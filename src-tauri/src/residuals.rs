@@ -1,0 +1,789 @@
+use std::collections::HashSet;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use winreg::enums::*;
+use winreg::{RegKey, HKEY};
+
+use crate::models::{
+    CleanReport, CleanTarget, InstalledApp, ResidualConfidence, ResidualItem, ResidualKind,
+};
+use crate::scanner::{
+    build_protected_roots, fast_directory_size, is_safe_specific_directory, trim_trailing_slashes,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// Common vendor/system folder names that must NEVER be flagged alone without an app subfolder
+const PROTECTED_SHARED_NAMES: &[&str] = &[
+    "microsoft",
+    "windows",
+    "windows nt",
+    "windows defender",
+    "windows powershell",
+    "windowsapps",
+    "common files",
+    "internet explorer",
+    "msbuild",
+    "reference assemblies",
+    "dotnet",
+    "package cache",
+    "packages",
+    "programs",
+    "temp",
+    "cache",
+    "caches",
+    "logs",
+    "config",
+    "default",
+    "public",
+    "all users",
+    "desktop",
+    "documents",
+    "downloads",
+    "google",
+    "apple",
+    "adobe",
+    "autodesk",
+    "jetbrains",
+    "nvidia",
+    "nvidia corporation",
+    "intel",
+    "amd",
+    "realtek",
+    "steam",
+    "valve",
+    "mozilla",
+];
+
+struct MatchProfile {
+    exact_names: Vec<String>,
+    compact_names: Vec<String>,
+    publisher_clean: Option<String>,
+    install_location_lower: Option<String>,
+}
+
+pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
+    let profile = build_match_profile(app);
+    let protected_roots = build_protected_roots();
+    let mut items: Vec<ResidualItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_item = |kind: ResidualKind,
+                         path: String,
+                         value_name: Option<String>,
+                         size_bytes: u64,
+                         confidence: ResidualConfidence,
+                         reason: &str| {
+        let dedup_key = format!(
+            "{:?}|{}|{}",
+            kind,
+            path.to_ascii_lowercase(),
+            value_name
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        );
+        if seen.insert(dedup_key.clone()) {
+            items.push(ResidualItem {
+                id: format!("res_{}", items.len() + 1),
+                kind,
+                path,
+                value_name,
+                size_bytes,
+                confidence,
+                reason: reason.to_string(),
+            });
+        }
+    };
+
+    // 1. Original InstallLocation check
+    if !app.install_location.is_empty() && is_safe_specific_directory(&app.install_location) {
+        let loc_path = Path::new(&app.install_location);
+        if loc_path.exists() {
+            let size = fast_directory_size(loc_path, 25_000);
+            push_item(
+                ResidualKind::Directory,
+                app.install_location.clone(),
+                None,
+                size,
+                ResidualConfidence::High,
+                "原软件安装目录残留",
+            );
+        }
+    }
+
+    // 2. Standard AppData / ProgramData / Program Files scan
+    let mut search_roots: Vec<(PathBuf, &str)> = Vec::new();
+    for (env_var, label) in [
+        ("APPDATA", "AppData\\Roaming 配置目录"),
+        ("LOCALAPPDATA", "AppData\\Local 数据缓存"),
+        ("ProgramData", "ProgramData 公共数据目录"),
+        ("ProgramFiles", "Program Files 目录"),
+        ("ProgramFiles(x86)", "Program Files (x86) 目录"),
+    ] {
+        if let Ok(val) = std::env::var(env_var) {
+            let p = PathBuf::from(&val);
+            if p.is_dir() {
+                search_roots.push((p.clone(), label));
+                if env_var == "LOCALAPPDATA" {
+                    let progs = p.join("Programs");
+                    if progs.is_dir() {
+                        search_roots.push((progs, "LocalAppData\\Programs 安装目录"));
+                    }
+                }
+            }
+        }
+    }
+
+    for (root_dir, label) in &search_roots {
+        // 2a. Check direct children `<root>\<Child>`
+        if let Ok(entries) = std::fs::read_dir(root_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let path_str = trim_trailing_slashes(&path.to_string_lossy());
+                let path_lower = path_str.to_ascii_lowercase();
+                if protected_roots.contains(&path_lower) {
+                    continue;
+                }
+
+                let Some(name_os) = path.file_name() else { continue };
+                let folder_name = name_os.to_string_lossy().to_string();
+                let folder_lower = folder_name.to_ascii_lowercase();
+
+                // If folder matches publisher, inspect `<root>\<Publisher>\<SubChild>` instead of deleting whole vendor folder!
+                if let Some(pub_name) = &profile.publisher_clean {
+                    if folder_lower == *pub_name || compact_alnum(&folder_lower) == compact_alnum(pub_name) {
+                        if path.is_dir() {
+                            if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                                for sub in sub_entries.flatten() {
+                                    let sub_path = sub.path();
+                                    let Some(sub_os) = sub_path.file_name() else { continue };
+                                    let sub_name = sub_os.to_string_lossy().to_string();
+                                    if let Some(conf) = match_name_confidence(&sub_name, &profile) {
+                                        let sub_str = trim_trailing_slashes(&sub_path.to_string_lossy());
+                                        if is_safe_specific_directory(&sub_str) {
+                                            let kind = if sub_path.is_dir() {
+                                                ResidualKind::Directory
+                                            } else {
+                                                ResidualKind::File
+                                            };
+                                            let sz = fast_directory_size(&sub_path, 15_000);
+                                            push_item(
+                                                kind,
+                                                sub_str,
+                                                None,
+                                                sz,
+                                                conf,
+                                                &format!("{} (发行商子目录匹配)", label),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                if is_protected_shared_name(&folder_lower) {
+                    continue;
+                }
+
+                if let Some(conf) = match_name_confidence(&folder_name, &profile) {
+                    if path.is_dir() && !is_safe_specific_directory(&path_str) {
+                        continue;
+                    }
+                    let kind = if path.is_dir() {
+                        ResidualKind::Directory
+                    } else {
+                        ResidualKind::File
+                    };
+                    let sz = fast_directory_size(&path, 15_000);
+                    push_item(kind, path_str, None, sz, conf, label);
+                }
+            }
+        }
+    }
+
+    // 3. Start Menu & Desktop shortcuts
+    let mut shortcut_dirs: Vec<(PathBuf, &str)> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        shortcut_dirs.push((
+            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            "当前用户开始菜单快捷方式",
+        ));
+    }
+    if let Ok(progdata) = std::env::var("ProgramData") {
+        shortcut_dirs.push((
+            PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            "系统公共开始菜单快捷方式",
+        ));
+    }
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        shortcut_dirs.push((PathBuf::from(userprofile).join("Desktop"), "桌面快捷方式"));
+    }
+    shortcut_dirs.push((PathBuf::from(r"C:\Users\Public\Desktop"), "公共桌面快捷方式"));
+
+    for (sc_dir, sc_label) in shortcut_dirs {
+        let is_desktop = sc_label.contains("桌面");
+        let Ok(entries) = std::fs::read_dir(&sc_dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // On Desktop, NEVER touch normal user folders/files — only `.lnk` or `.url` shortcuts!
+            if is_desktop {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext != "lnk" && ext != "url" {
+                    continue;
+                }
+            }
+
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if stem.is_empty() || is_protected_shared_name(&stem.to_ascii_lowercase()) {
+                continue;
+            }
+
+            if let Some(conf) = match_name_confidence(&stem, &profile) {
+                let kind = if path.is_dir() {
+                    ResidualKind::Directory
+                } else {
+                    ResidualKind::File
+                };
+                let sz = fast_directory_size(&path, 500);
+                push_item(
+                    kind,
+                    trim_trailing_slashes(&path.to_string_lossy()),
+                    None,
+                    sz,
+                    conf,
+                    sc_label,
+                );
+            }
+        }
+    }
+
+    // 4. Original Uninstall Registry Key (if uninstaller failed to remove its own registry entry)
+    let (hkey, hive_full, reg_flag) = if app.registry_hive == "HKLM" {
+        let flag = if app.arch == "x86" {
+            KEY_READ | KEY_WOW64_32KEY
+        } else {
+            KEY_READ | KEY_WOW64_64KEY
+        };
+        (HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE", flag)
+    } else {
+        (HKEY_CURRENT_USER, "HKEY_CURRENT_USER", KEY_READ)
+    };
+    // Note: for HKLM x86, registry_subkey already has `SOFTWARE\WOW6432Node\...`, so open with 64-bit view on explicit path
+    if RegKey::predef(hkey)
+        .open_subkey_with_flags(&app.registry_subkey, KEY_READ | KEY_WOW64_64KEY)
+        .is_ok()
+        || RegKey::predef(hkey)
+            .open_subkey_with_flags(&app.registry_subkey, reg_flag)
+            .is_ok()
+    {
+        push_item(
+            ResidualKind::RegistryKey,
+            format!(r"{}\{}", hive_full, app.registry_subkey),
+            None,
+            0,
+            ResidualConfidence::High,
+            "卸载列表注册表项残留",
+        );
+    }
+
+    // 5. Software Registry Keys (`HKCU\Software`, `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`)
+    let reg_software_roots: [(HKEY, &str, &str); 3] = [
+        (HKEY_CURRENT_USER, "HKEY_CURRENT_USER", r"Software"),
+        (HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE", r"SOFTWARE"),
+        (
+            HKEY_LOCAL_MACHINE,
+            "HKEY_LOCAL_MACHINE",
+            r"SOFTWARE\WOW6432Node",
+        ),
+    ];
+
+    for (root_hkey, hive_label, soft_subkey) in reg_software_roots {
+        let root = RegKey::predef(root_hkey);
+        let Ok(soft_key) = root.open_subkey_with_flags(soft_subkey, KEY_READ | KEY_WOW64_64KEY)
+        else {
+            continue;
+        };
+
+        for key_name in soft_key.enum_keys().flatten() {
+            let key_lower = key_name.to_ascii_lowercase();
+
+            // Check `<Software>\<Publisher>\<AppName>`
+            if let Some(pub_name) = &profile.publisher_clean {
+                if key_lower == *pub_name || compact_alnum(&key_lower) == compact_alnum(pub_name) {
+                    if let Ok(pub_key) =
+                        soft_key.open_subkey_with_flags(&key_name, KEY_READ | KEY_WOW64_64KEY)
+                    {
+                        for sub_name in pub_key.enum_keys().flatten() {
+                            if let Some(conf) = match_name_confidence(&sub_name, &profile) {
+                                push_item(
+                                    ResidualKind::RegistryKey,
+                                    format!(
+                                        r"{}\{}\{}\{}",
+                                        hive_label, soft_subkey, key_name, sub_name
+                                    ),
+                                    None,
+                                    0,
+                                    conf,
+                                    "软件配置注册表项 (发行商子项)",
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if is_protected_shared_name(&key_lower) || key_lower == "classes" || key_lower == "policies" || key_lower == "wow6432node" {
+                continue;
+            }
+
+            if let Some(conf) = match_name_confidence(&key_name, &profile) {
+                push_item(
+                    ResidualKind::RegistryKey,
+                    format!(r"{}\{}\{}", hive_label, soft_subkey, key_name),
+                    None,
+                    0,
+                    conf,
+                    "软件配置注册表项",
+                );
+            }
+        }
+    }
+
+    // 6. Registry Values pointing directly into InstallLocation (Run startup, MuiCache, Compatibility Store)
+    if let Some(loc_lower) = &profile.install_location_lower {
+        let loc_with_slash = format!(r"{}\", loc_lower);
+        let value_locations: [(HKEY, &str, &str, &str); 4] = [
+            (
+                HKEY_CURRENT_USER,
+                "HKEY_CURRENT_USER",
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                "开机自启注册表残留",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                "HKEY_LOCAL_MACHINE",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "系统开机自启注册表残留",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                "HKEY_CURRENT_USER",
+                r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+                "Shell MuiCache 路径缓存残留",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                "HKEY_CURRENT_USER",
+                r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
+                "兼容性助手执行记录残留",
+            ),
+        ];
+
+        for (vhkey, vhive, vsub, reason) in value_locations {
+            if let Ok(k) =
+                RegKey::predef(vhkey).open_subkey_with_flags(vsub, KEY_READ | KEY_WOW64_64KEY)
+            {
+                for (val_name, reg_val) in k.enum_values().flatten() {
+                    let val_name_lower = val_name.to_ascii_lowercase();
+                    let val_str = String::from_utf8_lossy(&reg_val.bytes).to_ascii_lowercase();
+                    if val_name_lower.starts_with(&loc_with_slash)
+                        || val_str.contains(&loc_with_slash)
+                    {
+                        push_item(
+                            ResidualKind::RegistryValue,
+                            format!(r"{}\{}", vhive, vsub),
+                            Some(val_name),
+                            0,
+                            ResidualConfidence::High,
+                            reason,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort: High confidence first, then Directories/Files, then Registry
+    items.sort_by(|a, b| {
+        let conf_ord = (a.confidence == ResidualConfidence::Medium)
+            .cmp(&(b.confidence == ResidualConfidence::Medium));
+        conf_ord.then_with(|| a.path.cmp(&b.path))
+    });
+
+    items
+}
+
+pub fn clean_selected_residuals(app_name: &str, targets: &[CleanTarget]) -> CleanReport {
+    let protected_roots = build_protected_roots();
+    let mut deleted_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+
+    // Prepare backup directory in %LOCALAPPDATA%\PureUninstaller\Backups\<timestamp>
+    let has_registry_targets = targets.iter().any(|t| {
+        matches!(
+            t.kind,
+            ResidualKind::RegistryKey | ResidualKind::RegistryValue
+        )
+    });
+
+    let backup_dir_path: Option<PathBuf> = if has_registry_targets {
+        std::env::var("LOCALAPPDATA").ok().and_then(|local| {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let safe_app: String = app_name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .take(32)
+                .collect();
+            let dir = PathBuf::from(local)
+                .join("Wispdrop")
+                .join("Backups")
+                .join(format!("{}_{}", safe_app, ts));
+            std::fs::create_dir_all(&dir).ok().map(|_| dir)
+        })
+    } else {
+        None
+    };
+
+    for (idx, target) in targets.iter().enumerate() {
+        match target.kind {
+            ResidualKind::Directory => {
+                let clean_path = trim_trailing_slashes(&target.path);
+                let lower = clean_path.to_ascii_lowercase();
+                if protected_roots.contains(&lower) || !is_safe_specific_directory(&clean_path) {
+                    errors.push(format!("安全拦截：拒绝删除受保护目录 {}", clean_path));
+                    continue;
+                }
+                let p = Path::new(&clean_path);
+                if !p.exists() {
+                    continue;
+                }
+                let sz = fast_directory_size(p, 25_000);
+                clear_readonly_recursive(p);
+                match std::fs::remove_dir_all(p) {
+                    Ok(_) => {
+                        deleted_count += 1;
+                        freed_bytes = freed_bytes.saturating_add(sz);
+                    }
+                    Err(e) => errors.push(format!("删除目录失败 {} ({})", clean_path, e)),
+                }
+            }
+            ResidualKind::File => {
+                let clean_path = trim_trailing_slashes(&target.path);
+                let p = Path::new(&clean_path);
+                if !p.exists() {
+                    continue;
+                }
+                let sz = p.metadata().map(|m| m.len()).unwrap_or(0);
+                if let Ok(meta) = p.metadata() {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(p, perms);
+                    }
+                }
+                match std::fs::remove_file(p) {
+                    Ok(_) => {
+                        deleted_count += 1;
+                        freed_bytes = freed_bytes.saturating_add(sz);
+                    }
+                    Err(e) => errors.push(format!("删除文件失败 {} ({})", clean_path, e)),
+                }
+            }
+            ResidualKind::RegistryKey => {
+                if let Some(bdir) = &backup_dir_path {
+                    let reg_file = bdir.join(format!("backup_{}.reg", idx + 1));
+                    let _ = export_registry_backup(&target.path, &reg_file);
+                }
+
+                match delete_registry_key_full(&target.path) {
+                    Ok(_) => deleted_count += 1,
+                    Err(e) => errors.push(format!("删除注册表项失败 {} ({})", target.path, e)),
+                }
+            }
+            ResidualKind::RegistryValue => {
+                let Some(val_name) = &target.value_name else {
+                    continue;
+                };
+                if let Some(bdir) = &backup_dir_path {
+                    let reg_file = bdir.join(format!("backup_val_{}.reg", idx + 1));
+                    let _ = export_registry_backup(&target.path, &reg_file);
+                }
+                match delete_registry_value_full(&target.path, val_name) {
+                    Ok(_) => deleted_count += 1,
+                    Err(e) => errors.push(format!(
+                        "删除注册表值失败 {}\\{} ({})",
+                        target.path, val_name, e
+                    )),
+                }
+            }
+        }
+    }
+
+    CleanReport {
+        deleted_count,
+        freed_bytes,
+        backup_dir: backup_dir_path.map(|p| p.to_string_lossy().to_string()),
+        errors,
+    }
+}
+
+fn export_registry_backup(full_key: &str, out_file: &Path) -> Result<(), ()> {
+    let short_key = full_key
+        .replacen("HKEY_LOCAL_MACHINE\\", "HKLM\\", 1)
+        .replacen("HKEY_CURRENT_USER\\", "HKCU\\", 1);
+    let _ = Command::new("reg.exe")
+        .args([
+            "export",
+            &short_key,
+            &out_file.to_string_lossy(),
+            "/y",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    Ok(())
+}
+
+fn split_hive_and_subkey(full_path: &str) -> Result<(HKEY, &str), String> {
+    let trimmed = full_path.trim_matches('\\');
+    let Some((hive_str, subkey)) = trimmed.split_once('\\') else {
+        return Err("无效的注册表路径".into());
+    };
+    if subkey.is_empty() || !subkey.contains('\\') && subkey.eq_ignore_ascii_case("software") {
+        return Err("安全拦截：禁止删除顶级注册表分支".into());
+    }
+    let hkey = match hive_str.to_ascii_uppercase().as_str() {
+        "HKEY_LOCAL_MACHINE" | "HKLM" => HKEY_LOCAL_MACHINE,
+        "HKEY_CURRENT_USER" | "HKCU" => HKEY_CURRENT_USER,
+        _ => return Err(format!("不支持的注册表根键: {}", hive_str)),
+    };
+    Ok((hkey, subkey))
+}
+
+fn delete_registry_key_full(full_path: &str) -> Result<(), String> {
+    let (hkey, subkey) = split_hive_and_subkey(full_path)?;
+    let root = RegKey::predef(hkey);
+    root.delete_subkey_all(subkey)
+        .map_err(|e| e.to_string())
+}
+
+fn delete_registry_value_full(full_key_path: &str, value_name: &str) -> Result<(), String> {
+    let (hkey, subkey) = split_hive_and_subkey(full_key_path)?;
+    let root = RegKey::predef(hkey);
+    let key = root
+        .open_subkey_with_flags(subkey, KEY_SET_VALUE | KEY_WOW64_64KEY)
+        .map_err(|e| e.to_string())?;
+    key.delete_value(value_name).map_err(|e| e.to_string())
+}
+
+fn clear_readonly_recursive(path: &Path) {
+    if let Ok(meta) = path.metadata() {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    clear_readonly_recursive(&entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn build_match_profile(app: &InstalledApp) -> MatchProfile {
+    let mut exact_names: Vec<String> = Vec::new();
+    let mut compact_names: Vec<String> = Vec::new();
+
+    let cleaned_title = strip_version_and_arch(&app.name);
+    if cleaned_title.chars().count() >= 3 && !is_protected_shared_name(&cleaned_title) {
+        exact_names.push(cleaned_title.clone());
+        let c = compact_alnum(&cleaned_title);
+        if c.chars().count() >= 4 {
+            compact_names.push(c);
+        }
+    }
+
+    let raw_lower = app.name.trim().to_ascii_lowercase();
+    if raw_lower.chars().count() >= 3
+        && !exact_names.contains(&raw_lower)
+        && !is_protected_shared_name(&raw_lower)
+    {
+        exact_names.push(raw_lower);
+    }
+
+    let install_location_lower = if !app.install_location.is_empty()
+        && is_safe_specific_directory(&app.install_location)
+    {
+        let clean_loc = trim_trailing_slashes(&app.install_location);
+        if let Some(leaf) = Path::new(&clean_loc).file_name().and_then(|n| n.to_str()) {
+            let leaf_clean = strip_version_and_arch(leaf);
+            if leaf_clean.chars().count() >= 3
+                && !is_protected_shared_name(&leaf_clean)
+                && !matches!(
+                    leaf_clean.as_str(),
+                    "app" | "bin" | "client" | "current" | "release" | "program"
+                )
+            {
+                if !exact_names.contains(&leaf_clean) {
+                    exact_names.push(leaf_clean.clone());
+                }
+                let c = compact_alnum(&leaf_clean);
+                if c.chars().count() >= 4 && !compact_names.contains(&c) {
+                    compact_names.push(c);
+                }
+            }
+        }
+        Some(clean_loc.to_ascii_lowercase())
+    } else {
+        None
+    };
+
+    let publisher_clean = clean_publisher_name(&app.publisher);
+
+    MatchProfile {
+        exact_names,
+        compact_names,
+        publisher_clean,
+        install_location_lower,
+    }
+}
+
+fn match_name_confidence(candidate: &str, profile: &MatchProfile) -> Option<ResidualConfidence> {
+    let cand_lower = candidate.trim().to_ascii_lowercase();
+    if cand_lower.chars().count() < 3 || is_protected_shared_name(&cand_lower) {
+        return None;
+    }
+
+    let cand_stripped = strip_version_and_arch(&cand_lower);
+    for exact in &profile.exact_names {
+        if cand_lower == *exact || (!cand_stripped.is_empty() && cand_stripped == *exact) {
+            return Some(ResidualConfidence::High);
+        }
+    }
+
+    let cand_compact = compact_alnum(&cand_lower);
+    if cand_compact.chars().count() >= 4 {
+        for comp in &profile.compact_names {
+            if cand_compact == *comp {
+                return Some(ResidualConfidence::High);
+            }
+            // Prefix/contains match only if token is reasonably distinctive (>= 6 chars)
+            if comp.chars().count() >= 6
+                && (cand_compact.starts_with(comp) || comp.starts_with(&cand_compact))
+                && cand_compact.chars().count() >= 5
+            {
+                return Some(ResidualConfidence::Medium);
+            }
+        }
+    }
+
+    None
+}
+
+fn strip_version_and_arch(name: &str) -> String {
+    let mut s = name.trim().to_ascii_lowercase();
+    for tag in [
+        "(64-bit)",
+        "(32-bit)",
+        "(x64)",
+        "(x86)",
+        "64-bit",
+        "32-bit",
+        " x64",
+        " x86",
+    ] {
+        s = s.replace(tag, " ");
+    }
+
+    // Remove trailing version tokens like `v2.4.1`, `24.09`, `1.0.0.2`
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let stripped = tok.trim_matches(|c: char| c == '(' || c == ')' || c == '-' || c == ',');
+        if stripped.is_empty() {
+            continue;
+        }
+        let without_v = stripped.strip_prefix('v').unwrap_or(stripped);
+        let looks_like_ver = idx > 0
+            && without_v
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '_' || c == '-');
+        if looks_like_ver && without_v.chars().any(|c| c.is_ascii_digit()) {
+            break;
+        }
+        kept.push(stripped);
+    }
+
+    kept.join(" ").trim().to_string()
+}
+
+fn clean_publisher_name(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    for suffix in [
+        ", inc.",
+        " inc.",
+        " inc",
+        ", llc",
+        " llc",
+        ", ltd.",
+        " co., ltd.",
+        " co.,ltd.",
+        " ltd.",
+        " ltd",
+        " corporation",
+        " corp.",
+        " corp",
+        " gmbh",
+        " software",
+        " technologies",
+    ] {
+        if s.ends_with(suffix) {
+            let new_len = s.len() - suffix.len();
+            s.truncate(new_len);
+            s = s.trim().trim_end_matches(',').trim().to_string();
+        }
+    }
+    if s.chars().count() < 2 || s == "microsoft" {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn compact_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn is_protected_shared_name(lower_name: &str) -> bool {
+    PROTECTED_SHARED_NAMES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(lower_name))
+}

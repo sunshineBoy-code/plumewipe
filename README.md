@@ -1,0 +1,104 @@
+<div align="center">
+  <img src="src/assets/logo.png" width="96" height="96" alt="Wispdrop Logo" />
+  <h1>净卸 · Wispdrop</h1>
+  <p><strong>轻量、极速、macOS 质感的 Windows 软件卸载与深度残留清理工具</strong></p>
+  <p>基于 <strong>Rust + Tauri v2 + Vue 3 + TypeScript</strong> 构建，单文件便携版仅 ~3.6 MB，无需安装，零外部运行时依赖。</p>
+</div>
+
+---
+
+## 核心特性
+
+- **极速并发扫描**：Rust 多线程（`rayon` + `jwalk`）并发读取 `HKLM` / `HKCU` 的 64 位与 32 位（`WOW6432Node`）注册表视图，自动过滤系统补丁与隐藏子组件，毫秒级加载本机应用列表、原生 Win32 图标与真实目录占用体积。
+- **macOS 风格三栏交互（Pearcleaner / CleanMyMac 灵感）**：
+  - **一体化无边框窗口** + **清爽浅色云母 / 深空灰暗色**双主题一键切换。
+  - **左侧导航栏**：按全部应用、大型应用（`> 500 MB`）、64 位、32 位、用户级分类筛选，附带磁盘总占用概览与管理员权限状态。
+  - **右侧实时透视面板**：选中任意软件即可预览它在磁盘目录（`AppData`、`ProgramData`、快捷方式等）与注册表中的关联分布。
+- **进程树级标准卸载监控（Win32 Job Object）**：
+  - 自动将 MSI 的 `MsiExec.exe /I{GUID}` 转换为直接卸载模式 `/X{GUID}`。
+  - 通过 **Win32 Job Object** 追踪整个卸载进程树（解决 NSIS / Inno Setup 派生临时目录子进程并提前退出父进程的问题），待全部卸载子进程退出后自动触发残留扫描。
+- **深度残留清理与安全防护**：
+  - 自动剥离版本号与架构标签，匹配残留安装目录、`AppData`（`Roaming` / `Local` / `Programs`）、`ProgramData`、开始菜单/桌面快捷方式、`Software` 注册表分支、开机启动项 `Run` 及 `MuiCache`。
+  - **系统与共享厂商白名单**：严格拦截系统关键目录与共享厂商父目录，按 **高置信度（默认勾选）** 与 **建议确认（默认不勾选）** 分级展示。
+  - **自动 `.reg` 注册表备份**：清理任何注册表残留前，自动导出 `.reg` 备份至 `%LOCALAPPDATA%\Wispdrop\Backups\`，随时可双击还原。
+- **实用快捷工具**：支持 `Ctrl+F` 即时搜索、`F5` 刷新、右键菜单一键跳转 `Regedit` 注册表条目、打开安装目录与复制卸载命令。
+
+---
+
+## 技术栈
+
+| 层级 | 技术选型 |
+| :--- | :--- |
+| 桌面框架 | [Tauri v2](https://v2.tauri.app/)（复用 Windows 系统自带 Edge WebView2） |
+| 后端核心 | **Rust**（`winreg`、`windows-sys`、`rayon`、`jwalk`、`png`、`base64`） |
+| 前端界面 | **Vue 3** + **TypeScript** + **Vite 6** + **Tailwind CSS v4** + `lucide-vue-next` |
+
+---
+
+## 项目结构
+
+```text
+├── index.html
+├── package.json
+├── src/                        # Vue 3 前端源码
+│   ├── App.vue                 # 主界面（无边框顶栏、三栏式布局、卸载与残留清理弹窗）
+│   ├── types.ts                # 前后端 IPC 数据类型定义
+│   ├── style.css               # Tailwind CSS v4 与滚动条样式
+│   └── assets/logo.png         # 应用高清透明图标
+└── src-tauri/                  # Rust / Tauri v2 后端源码
+    ├── Cargo.toml
+    ├── build.rs                # Release 模式自动嵌入 UAC 管理员权限清单
+    ├── tauri.conf.json         # Tauri v2 窗口与打包配置
+    ├── capabilities/           # Tauri v2 窗口权限声明
+    ├── icons/                  # 多尺寸 Windows .ico 与 .png 图标
+    └── src/
+        ├── main.rs             # Tauri 命令入口与实机冒烟测试
+        ├── models.rs           # 公共数据结构
+        ├── scanner.rs          # 32/64 位注册表并发扫描、目录体积计算与日期补全
+        ├── icon.rs             # Win32 ExtractIconExW / SHGetFileInfoW 图标提取与缓存
+        ├── uninstaller.rs      # Job Object 卸载进程树监控、UAC 提权、Regedit 跳转
+        └── residuals.rs        # 深度残留匹配算法、白名单护栏与自动 .reg 备份清理
+```
+
+---
+
+## 本地开发与构建
+
+### 环境要求
+
+- **Node.js** `>= 20` 与 **pnpm** `>= 9`
+- **Rust** 工具链（`stable-x86_64-pc-windows-msvc`）
+- **MSVC C++ 编译工具**与 **Windows 10/11 SDK**
+
+### 常用命令
+
+```powershell
+# 1. 安装前端依赖
+pnpm install
+
+# 2. 启动开发模式（支持热重载；Debug 模式不强制弹 UAC，可在界面左侧一键提权）
+pnpm tauri dev
+
+# 3. 运行 Rust 后端实机单元测试（校验注册表扫描与防误删白名单）
+cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
+
+# 4. 构建单文件便携版 .exe（产物位于 src-tauri/target/release/wispdrop.exe）
+pnpm tauri build --no-bundle
+
+# 5. 构建完整安装包（NSIS / MSI）
+pnpm tauri build
+```
+
+---
+
+## 后续规划（Roadmap）
+
+- [ ] 强制卸载模式（针对卸载程序损坏的软件，集成 Win32 Restart Manager 解除文件进程占用）
+- [ ] Windows Store / UWP 应用扫描与一键卸载
+- [ ] 多选批量卸载与已安装软件列表导出（HTML / CSV / JSON）
+
+---
+
+## 免责声明
+
+本工具涉及 Windows 文件系统与注册表清理。尽管已内置关键路径白名单、分级置信度勾选与注册表 `.reg` 自动备份机制，在清理“建议确认”类别的残留项前仍建议人工核对路径。

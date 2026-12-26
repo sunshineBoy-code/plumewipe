@@ -1,0 +1,56 @@
+export interface InstalledApp {
+  id: string;
+  name: string;
+  version: string;
+  publisher: string;
+  install_date: string;
+  install_location: string;
+  uninstall_string: string;
+  quiet_uninstall_string: string;
+  display_icon: string;
+  icon_data_url: string | null;
+  size_bytes: number;
+  arch: "x64" | "x86";
+  scope: "Machine" | "User";
+  registry_hive: "HKLM" | "HKCU";
+  registry_subkey: string;
+  full_registry_path: string;
+  is_msi: boolean;
+}
+
+export type ResidualKind = "Directory" | "File" | "RegistryKey" | "RegistryValue";
+export type ResidualConfidence = "High" | "Medium";
+
+export interface ResidualItem {
+  id: string;
+  kind: ResidualKind;
+  path: string;
+  value_name: string | null;
+  size_bytes: number;
+  confidence: ResidualConfidence;
+  reason: string;
+}
+
+export interface UninstallMonitorResult {
+  launched: boolean;
+  exit_code: number | null;
+  skipped_wait: boolean;
+  message: string;
+}
+
+export interface CleanTarget {
+  kind: ResidualKind;
+  path: string;
+  value_name: string | null;
+}
+
+export interface CleanReport {
+  deleted_count: number;
+  freed_bytes: number;
+  backup_dir: string | null;
+  errors: string[];
+}
+
+export type SortField = "name" | "size_bytes" | "install_date" | "publisher";
+export type SortOrder = "asc" | "desc";
+export type ArchFilter = "all" | "large" | "x64" | "x86" | "user";
