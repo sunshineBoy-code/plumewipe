@@ -54,3 +54,15 @@ export interface CleanReport {
 export type SortField = "name" | "size_bytes" | "install_date" | "publisher";
 export type SortOrder = "asc" | "desc";
 export type ArchFilter = "all" | "large" | "x64" | "x86" | "user";
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  published_at: string;
+}

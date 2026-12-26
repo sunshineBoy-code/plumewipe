@@ -12,6 +12,7 @@ import {
   Copy,
   Cpu,
   Database,
+  Download,
   ExternalLink,
   FileText,
   Folder,
@@ -42,6 +43,7 @@ import type {
   SortField,
   SortOrder,
   UninstallMonitorResult,
+  UpdateInfo,
 } from "./types";
 
 const appWindow = getCurrentWindow();
@@ -100,6 +102,57 @@ const residuals = ref<ResidualItem[]>([]);
 const selectedResidualIds = ref<Set<string>>(new Set());
 const cleanReport = ref<CleanReport | null>(null);
 const monitorInfo = ref<string>("");
+
+// Update checker state
+const appVersion = ref("0.1.0");
+const updateModalOpen = ref(false);
+const checkingUpdate = ref(false);
+const downloadingUpdate = ref(false);
+const updateInfo = ref<UpdateInfo | null>(null);
+const updateError = ref<string | null>(null);
+
+async function checkForUpdates(silent = false) {
+  if (!silent) {
+    updateModalOpen.value = true;
+  }
+  checkingUpdate.value = true;
+  updateError.value = null;
+  try {
+    const info = await invoke<UpdateInfo>("check_for_updates");
+    updateInfo.value = info;
+    appVersion.value = info.current_version;
+  } catch (e) {
+    updateError.value = String(e);
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function handleDownloadUpdate() {
+  const info = updateInfo.value;
+  if (!info || !info.download_url) return;
+  downloadingUpdate.value = true;
+  updateError.value = null;
+  try {
+    await invoke<string>("download_and_launch_update", {
+      downloadUrl: info.download_url,
+      assetName: info.asset_name || `Wispdrop_${info.latest_version}_x64-setup.exe`,
+    });
+    showToast("新版本安装向导已启动，请按提示完成更新");
+  } catch (e) {
+    updateError.value = String(e);
+  } finally {
+    downloadingUpdate.value = false;
+  }
+}
+
+async function handleOpenExternalUrl(url: string) {
+  try {
+    await invoke("open_external_url", { url });
+  } catch (e) {
+    showToast(String(e));
+  }
+}
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 function showToast(msg: string) {
@@ -465,12 +518,20 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (!loading.value) loadApps();
   } else if (e.key === "Escape") {
     if (ctxMenu.value.visible) closeContextMenu();
+    else if (updateModalOpen.value && !downloadingUpdate.value) updateModalOpen.value = false;
     else if (modalStage.value !== "closed") closeModal();
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   loadApps();
+  try {
+    appVersion.value = await invoke<string>("get_app_version");
+  } catch {
+    // ignore
+  }
+  // Silent background update check
+  checkForUpdates(true);
   window.addEventListener("click", closeContextMenu);
   window.addEventListener("keydown", handleGlobalKeydown);
 });
@@ -637,6 +698,33 @@ onBeforeUnmount(() => {
               <span>点击以管理员身份提权</span>
             </button>
           </div>
+        </div>
+
+        <!-- Version & Update Checker Bar -->
+        <div class="flex items-center justify-between px-1.5 text-[11px]">
+          <span class="font-mono" :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">
+            v{{ appVersion }}
+          </span>
+          <button
+            @click="checkForUpdates(false)"
+            class="flex items-center gap-1 font-medium transition cursor-pointer"
+            :class="
+              updateInfo?.has_update
+                ? 'text-blue-500 hover:text-blue-400'
+                : isDark
+                  ? 'text-zinc-400 hover:text-zinc-200'
+                  : 'text-zinc-500 hover:text-zinc-800'
+            "
+          >
+            <span
+              v-if="updateInfo?.has_update"
+              class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"
+            />
+            <Download v-else class="w-3 h-3" />
+            <span>
+              {{ updateInfo?.has_update ? `新版本 v${updateInfo.latest_version}` : "检查更新" }}
+            </span>
+          </button>
         </div>
       </div>
     </aside>
@@ -1582,6 +1670,141 @@ onBeforeUnmount(() => {
             >
               完成
             </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== Software Update Sheet Modal ==================== -->
+    <div
+      v-if="updateModalOpen"
+      class="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-6"
+    >
+      <div
+        class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden"
+        :class="
+          isDark
+            ? 'bg-[#1E1E22] border-zinc-700/80 text-zinc-100'
+            : 'bg-white border-zinc-200 text-zinc-900'
+        "
+      >
+        <div
+          class="flex items-center justify-between px-5 py-3.5 border-b"
+          :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
+        >
+          <div class="flex items-center gap-2.5">
+            <img :src="logoUrl" alt="Wispdrop" class="w-6 h-6 rounded-md" />
+            <span class="text-sm font-semibold">软件更新</span>
+          </div>
+          <button
+            v-if="!downloadingUpdate"
+            @click="updateModalOpen = false"
+            class="p-1 rounded-lg transition cursor-pointer"
+            :class="isDark ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-zinc-100 text-zinc-500'"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <div class="p-5 space-y-4">
+          <div v-if="checkingUpdate" class="py-8 text-center space-y-3">
+            <Loader2 class="w-7 h-7 text-blue-500 animate-spin mx-auto" />
+            <div class="text-xs opacity-70">正在连接 GitHub Releases 检查最新版本...</div>
+          </div>
+
+          <div v-else-if="updateError" class="space-y-3">
+            <div
+              class="rounded-xl p-3.5 border bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-300 text-xs flex items-start gap-2.5"
+            >
+              <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{{ updateError }}</span>
+            </div>
+            <div class="flex justify-end gap-2">
+              <button
+                @click="handleOpenExternalUrl('https://github.com/sunshineBoy-code/wispdrop/releases')"
+                class="px-3.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer"
+                :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+              >
+                打开 GitHub Releases
+              </button>
+              <button
+                @click="checkForUpdates(false)"
+                class="px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+              >
+                重试
+              </button>
+            </div>
+          </div>
+
+          <div v-else-if="updateInfo && !updateInfo.has_update" class="py-4 text-center space-y-3">
+            <CheckCircle2 class="w-10 h-10 text-emerald-500 mx-auto" />
+            <div>
+              <div class="text-sm font-semibold">当前已是最新版本</div>
+              <div class="text-xs mt-1 font-mono" :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">
+                净卸 · Wispdrop v{{ updateInfo.current_version }}
+              </div>
+            </div>
+            <div class="flex justify-center gap-2 pt-2">
+              <button
+                @click="handleOpenExternalUrl(updateInfo.release_url)"
+                class="px-3.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer"
+                :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+              >
+                查看发布页
+              </button>
+              <button
+                @click="updateModalOpen = false"
+                class="px-5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+              >
+                好的
+              </button>
+            </div>
+          </div>
+
+          <div v-else-if="updateInfo && updateInfo.has_update" class="space-y-4">
+            <div class="flex items-center justify-between">
+              <div>
+                <div class="text-sm font-semibold">发现新版本 {{ updateInfo.release_name }}</div>
+                <div class="text-xs mt-0.5 font-mono" :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">
+                  v{{ updateInfo.current_version }} → v{{ updateInfo.latest_version }}
+                  <span v-if="updateInfo.published_at"> · {{ updateInfo.published_at }}</span>
+                </div>
+              </div>
+              <span
+                class="px-2 py-0.5 rounded-md text-[11px] font-medium bg-blue-500/15 text-blue-500"
+              >
+                可用更新
+              </span>
+            </div>
+
+            <div
+              v-if="updateInfo.release_notes"
+              class="rounded-xl border p-3 text-xs leading-relaxed max-h-40 overflow-y-auto whitespace-pre-wrap"
+              :class="isDark ? 'bg-zinc-900/70 border-zinc-800 text-zinc-300' : 'bg-zinc-50 border-zinc-200 text-zinc-600'"
+            >
+              {{ updateInfo.release_notes }}
+            </div>
+
+            <div class="flex items-center justify-end gap-2">
+              <button
+                @click="handleOpenExternalUrl(updateInfo.release_url)"
+                :disabled="downloadingUpdate"
+                class="px-3.5 py-2 rounded-xl border text-xs font-medium cursor-pointer disabled:opacity-40"
+                :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+              >
+                浏览器下载
+              </button>
+              <button
+                v-if="updateInfo.download_url"
+                @click="handleDownloadUpdate"
+                :disabled="downloadingUpdate"
+                class="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+              >
+                <Loader2 v-if="downloadingUpdate" class="w-3.5 h-3.5 animate-spin" />
+                <Download v-else class="w-3.5 h-3.5" />
+                <span>{{ downloadingUpdate ? "正在下载安装包..." : "立即下载并安装" }}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

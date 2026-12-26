@@ -5,6 +5,7 @@ mod models;
 mod residuals;
 mod scanner;
 mod uninstaller;
+mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -82,6 +83,35 @@ async fn clean_residuals(
     .map_err(|e| format!("清理任务异常: {}", e))
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::get_app_version()
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_for_updates)
+        .await
+        .map_err(|e| format!("检查更新任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    download_url: String,
+    asset_name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_launch_update(&download_url, &asset_name)
+    })
+    .await
+    .map_err(|e| format!("下载更新任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState {
@@ -97,6 +127,10 @@ fn main() {
             skip_uninstall_wait,
             scan_residuals,
             clean_residuals,
+            get_app_version,
+            check_for_updates,
+            download_and_launch_update,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pure Uninstaller");

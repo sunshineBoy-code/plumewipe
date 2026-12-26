@@ -21,6 +21,7 @@
   - 自动剥离版本号与架构标签，匹配残留安装目录、`AppData`（`Roaming` / `Local` / `Programs`）、`ProgramData`、开始菜单/桌面快捷方式、`Software` 注册表分支、开机启动项 `Run` 及 `MuiCache`。
   - **系统与共享厂商白名单**：严格拦截系统关键目录与共享厂商父目录，按 **高置信度（默认勾选）** 与 **建议确认（默认不勾选）** 分级展示。
   - **自动 `.reg` 注册表备份**：清理任何注册表残留前，自动导出 `.reg` 备份至 `%LOCALAPPDATA%\Wispdrop\Backups\`，随时可双击还原。
+- **检测更新**：启动时后台静默检查 [GitHub Releases](https://github.com/sunshineBoy-code/wispdrop/releases) 最新版本，左下角提示新版本；支持一键下载 NSIS 安装包并自动启动升级向导。
 - **实用快捷工具**：支持 `Ctrl+F` 即时搜索、`F5` 刷新、右键菜单一键跳转 `Regedit` 注册表条目、打开安装目录与复制卸载命令。
 
 ---
@@ -62,6 +63,15 @@
 
 ---
 
+## 下载安装
+
+前往 [Releases](https://github.com/sunshineBoy-code/wispdrop/releases) 下载：
+
+- `Wispdrop_x.y.z_x64-setup.exe`：简体中文安装向导（推荐，支持自动更新）
+- `Wispdrop.exe`：单文件便携版，免安装直接运行
+
+---
+
 ## 本地开发与构建
 
 ### 环境要求
@@ -85,7 +95,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
 # 4. 构建单文件便携版 .exe（产物位于 src-tauri/target/release/wispdrop.exe）
 pnpm tauri build --no-bundle
 
-# 5. 构建完整安装包（NSIS / MSI）
+# 5. 构建中文 NSIS 安装包（产物位于 src-tauri/target/release/bundle/nsis/）
 pnpm tauri build
 ```
 
@@ -95,6 +105,7 @@ pnpm tauri build
 
 - [ ] 强制卸载模式（针对卸载程序损坏的软件，集成 Win32 Restart Manager 解除文件进程占用）
 - [ ] Windows Store / UWP 应用扫描与一键卸载
+- [x] 基于 GitHub Releases 的检测更新与一键升级
 - [ ] 多选批量卸载与已安装软件列表导出（HTML / CSV / JSON）
 
 ---
