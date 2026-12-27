@@ -307,6 +307,19 @@ pub fn download_and_launch_update(
         }
     }
 
+    // Verify downloaded binary integrity (size >= 200KB + valid PE "MZ" or MSI OLE header)
+    let file_bytes = std::fs::read(&dest).map_err(|e| format!("无法读取已下载的安装包: {}", e))?;
+    let valid_magic = file_bytes.len() >= 200 * 1024
+        && (file_bytes.starts_with(b"MZ")
+            || file_bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]));
+    if !valid_magic {
+        let _ = std::fs::remove_file(&dest);
+        return Err(
+            "下载的安装包不完整或校验异常（可能被网络代理拦截），请点击“浏览器下载”手动获取"
+                .into(),
+        );
+    }
+
     let verb = to_wide("open");
     let file = to_wide(&dest_str);
     let res = unsafe {

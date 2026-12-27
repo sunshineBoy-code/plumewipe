@@ -148,12 +148,26 @@ let unlistenDownloadProgress: UnlistenFn | null = null;
 // Bulk multi-select uninstall state
 const bulkMode = ref(false);
 const bulkSelectedIds = ref<Set<string>>(new Set());
+const bulkAbortRequested = ref(false);
 const bulkProgress = ref<{ active: boolean; currentIndex: number; total: number; currentName: string }>({
   active: false,
   currentIndex: 0,
   total: 0,
   currentName: "",
 });
+
+function formatPreviewReason(reason: string): string {
+  const map: Record<string, string> = {
+    原软件安装目录残留: "程序主安装目录",
+    卸载列表注册表项残留: "注册表卸载入口",
+    开机自启注册表残留: "开机自启动项",
+    系统开机自启注册表残留: "系统开机自启动项",
+    "Shell MuiCache 路径缓存残留": "系统执行缓存 (MuiCache)",
+    兼容性助手执行记录残留: "兼容性执行记录",
+  };
+  if (map[reason]) return map[reason];
+  return reason.replace(/残留$/, "");
+}
 
 // Broken uninstaller fallback banner inside confirm modal
 const uninstallerMissingMsg = ref<string | null>(null);
@@ -330,6 +344,7 @@ async function executeBulkUninstall() {
   const targets = [...bulkSelectedApps.value];
   if (targets.length === 0) return;
 
+  bulkAbortRequested.value = false;
   bulkProgress.value = {
     active: true,
     currentIndex: 0,
@@ -339,8 +354,10 @@ async function executeBulkUninstall() {
 
   const aggregatedResiduals: ResidualItem[] = [];
   const seenPaths = new Set<string>();
+  let completedCount = 0;
 
   for (let i = 0; i < targets.length; i++) {
+    if (bulkAbortRequested.value) break;
     const app = targets[i];
     bulkProgress.value.currentIndex = i + 1;
     bulkProgress.value.currentName = app.name;
@@ -352,6 +369,7 @@ async function executeBulkUninstall() {
     } catch {
       // Continue remaining apps even if one uninstaller fails or is missing
     }
+    completedCount++;
     try {
       const found = await invoke<ResidualItem[]>("scan_residuals", { app });
       for (const item of found) {
@@ -367,6 +385,7 @@ async function executeBulkUninstall() {
     } catch {
       // ignore scan error
     }
+    if (bulkAbortRequested.value) break;
   }
 
   bulkProgress.value.active = false;
@@ -375,7 +394,9 @@ async function executeBulkUninstall() {
 
   activeApp.value = {
     ...targets[0],
-    name: `批量卸载汇总 (${targets.length} 款应用)`,
+    name: bulkAbortRequested.value
+      ? `批量卸载汇总 (已执行 ${completedCount}/${targets.length} 款)`
+      : `批量卸载汇总 (${completedCount} 款应用)`,
     publisher: "Wispdrop 批量清理",
     version: "",
   };
@@ -385,10 +406,17 @@ async function executeBulkUninstall() {
     if (item.confidence === "High") preselected.add(item.id);
   }
   selectedResidualIds.value = preselected;
-  monitorInfo.value = `已完成 ${targets.length} 款应用的批量卸载`;
+  monitorInfo.value = bulkAbortRequested.value
+    ? `已中止后续队列，共完成 ${completedCount} 款应用的卸载与残留扫描`
+    : `已完成 ${completedCount} 款应用的批量卸载`;
   modalStage.value = "results";
   refreshLockingProcesses(aggregatedResiduals);
   await loadApps();
+}
+
+async function handleAbortBulk() {
+  bulkAbortRequested.value = true;
+  await handleSkipWait();
 }
 
 interface ChangelogSection {
@@ -996,6 +1024,44 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     else if (settingsModalOpen.value) settingsModalOpen.value = false;
     else if (updateModalOpen.value && !downloadingUpdate.value) updateModalOpen.value = false;
     else if (modalStage.value !== "closed") closeModal();
+  } else if (
+    modalStage.value === "closed" &&
+    !settingsModalOpen.value &&
+    !updateModalOpen.value &&
+    !uwpConfirmApp.value &&
+    !bulkProgress.value.active
+  ) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      if (archFilter.value === "uwp") {
+        const list = filteredUwpApps.value;
+        if (list.length === 0) return;
+        const idx = list.findIndex((u) => u.id === selectedUwpId.value);
+        const nextIdx = Math.max(0, Math.min(list.length - 1, idx + delta));
+        selectedUwpId.value = list[nextIdx].id;
+        document
+          .querySelector(`[data-app-row="${CSS.escape(list[nextIdx].id)}"]`)
+          ?.scrollIntoView({ block: "nearest" });
+      } else {
+        const list = filteredApps.value;
+        if (list.length === 0) return;
+        const idx = list.findIndex((a) => a.id === selectedAppId.value);
+        const nextIdx = Math.max(0, Math.min(list.length - 1, idx + delta));
+        selectedAppId.value = list[nextIdx].id;
+        document
+          .querySelector(`[data-app-row="${CSS.escape(list[nextIdx].id)}"]`)
+          ?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "Enter" && !bulkMode.value) {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "button" || tag === "textarea") return;
+      if (archFilter.value === "uwp" && selectedUwpApp.value) {
+        uwpConfirmApp.value = selectedUwpApp.value;
+      } else if (selectedApp.value) {
+        openUninstallConfirm(selectedApp.value);
+      }
+    }
   }
 }
 
@@ -1493,6 +1559,7 @@ onBeforeUnmount(() => {
             <div
               v-for="uwp in filteredUwpApps"
               :key="uwp.id"
+              :data-app-row="uwp.id"
               @click="selectedUwpId = uwp.id"
               @dblclick="uwpConfirmApp = uwp"
               class="group flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl transition-all cursor-pointer"
@@ -1512,7 +1579,7 @@ onBeforeUnmount(() => {
                   :class="
                     isDark
                       ? 'bg-zinc-800/90 border-zinc-700/70'
-                      : 'bg-white border-zinc-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.05)]'
+                      : 'bg-slate-200/80 border-slate-300/70 shadow-[0_1px_3px_rgba(0,0,0,0.05)]'
                   "
                 >
                   <img
@@ -1582,7 +1649,7 @@ onBeforeUnmount(() => {
                 :class="
                   isDark
                     ? 'bg-zinc-800/90 border-zinc-700'
-                    : 'bg-white border-zinc-200/90 shadow-sm'
+                    : 'bg-slate-200/80 border-slate-300/70 shadow-sm'
                 "
               >
                 <img
@@ -1708,6 +1775,7 @@ onBeforeUnmount(() => {
             <div
               v-for="app in filteredApps"
               :key="app.id"
+              :data-app-row="app.id"
               @click="bulkMode ? toggleBulkItem(app.id) : (selectedAppId = app.id)"
               @dblclick="!bulkMode && openUninstallConfirm(app)"
               @contextmenu="onRowContextMenu($event, app)"
@@ -2070,7 +2138,7 @@ onBeforeUnmount(() => {
                         class="text-[11px] font-medium truncate"
                         :class="isDark ? 'text-zinc-300' : 'text-zinc-700'"
                       >
-                        {{ item.reason }}
+                        {{ formatPreviewReason(item.reason) }}
                       </span>
                       <span
                         v-if="item.size_bytes > 0"
@@ -2987,13 +3055,21 @@ onBeforeUnmount(() => {
           </div>
           <div class="text-xs opacity-75 truncate">{{ bulkProgress.currentName }}</div>
         </div>
-        <button
-          @click="handleSkipWait"
-          class="px-4 py-1.5 rounded-xl border text-xs cursor-pointer"
-          :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
-        >
-          跳过当前等待，继续下一个
-        </button>
+        <div class="flex items-center justify-center gap-2">
+          <button
+            @click="handleSkipWait"
+            class="px-3.5 py-1.5 rounded-xl border text-xs cursor-pointer"
+            :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+          >
+            跳过当前等待
+          </button>
+          <button
+            @click="handleAbortBulk"
+            class="px-3.5 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-500 border border-red-500/30 text-xs font-medium cursor-pointer"
+          >
+            终止后续卸载
+          </button>
+        </div>
       </div>
     </div>
 
