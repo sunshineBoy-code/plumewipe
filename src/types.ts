@@ -79,7 +79,7 @@ export interface CleanReport {
 
 export type SortField = "name" | "size_bytes" | "install_date" | "publisher";
 export type SortOrder = "asc" | "desc";
-export type ArchFilter = "all" | "large" | "x64" | "x86" | "user" | "uwp";
+export type ArchFilter = "all" | "user" | "machine" | "large" | "uwp";
 
 export interface UpdateInfo {
   current_version: string;

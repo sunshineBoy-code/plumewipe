@@ -137,6 +137,11 @@ fn jump_to_registry(full_registry_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn preflight_check_uninstaller(app: InstalledApp) -> Result<(), String> {
+    uninstaller::preflight_check_uninstaller(&app)
+}
+
+#[tauri::command]
 async fn start_standard_uninstall(
     app: InstalledApp,
     prefer_quiet: Option<bool>,
@@ -175,8 +180,8 @@ async fn find_locking_processes(paths: Vec<String>) -> Result<Vec<LockingProcess
 }
 
 #[tauri::command]
-fn terminate_locking_process(pid: u32) -> Result<(), String> {
-    force_remove::terminate_locking_process(pid)
+fn terminate_locking_process(pid: u32, service_name: Option<String>) -> Result<(), String> {
+    force_remove::terminate_locking_process(pid, service_name.as_deref())
 }
 
 #[tauri::command]
@@ -331,6 +336,7 @@ fn main() {
             get_installed_apps,
             open_folder,
             jump_to_registry,
+            preflight_check_uninstaller,
             start_standard_uninstall,
             skip_uninstall_wait,
             scan_residuals,

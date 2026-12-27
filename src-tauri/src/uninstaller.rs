@@ -222,6 +222,26 @@ fn split_exe_and_args(cmd: &str) -> (String, String) {
     }
 }
 
+pub fn preflight_check_uninstaller(app: &InstalledApp) -> Result<(), String> {
+    let raw_cmd = if !app.uninstall_string.is_empty() {
+        &app.uninstall_string
+    } else {
+        &app.quiet_uninstall_string
+    };
+    if raw_cmd.trim().is_empty() {
+        return Err("该程序未注册可用的卸载命令 (UninstallString)".into());
+    }
+    let normalized_cmd = normalize_uninstall_command(raw_cmd, app.is_msi);
+    let (exe_part, _) = split_exe_and_args(&normalized_cmd);
+    if !is_system_command_exe(&exe_part)
+        && (exe_part.contains('\\') || exe_part.contains('/'))
+        && !Path::new(&exe_part).exists()
+    {
+        return Err(format!("未找到官方卸载程序文件：{}", exe_part));
+    }
+    Ok(())
+}
+
 pub fn run_standard_uninstall(
     app: &InstalledApp,
     skip_flag: &AtomicBool,

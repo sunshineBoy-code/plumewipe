@@ -11,6 +11,8 @@ import {
   Boxes,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Cpu,
   Database,
@@ -40,6 +42,7 @@ import {
   Sun,
   Trash2,
   User,
+  Users,
   X,
   Zap,
 } from "lucide-vue-next";
@@ -111,7 +114,21 @@ const searchInputRef = ref<HTMLInputElement | null>(null);
 // Live Pearcleaner-style footprint preview in right inspector
 const previewResiduals = ref<ResidualItem[]>([]);
 const previewLoading = ref(false);
+const showAppMeta = ref(false);
 let previewReqToken = 0;
+
+const previewFileItems = computed(() =>
+  previewResiduals.value.filter((i) => i.kind === "Directory" || i.kind === "File")
+);
+const previewRegItems = computed(() =>
+  previewResiduals.value.filter((i) => i.kind === "RegistryKey" || i.kind === "RegistryValue")
+);
+
+async function copyText(text: string, label = "内容") {
+  if (!text) return;
+  await navigator.clipboard.writeText(text);
+  showToast(`已复制${label}到剪贴板`);
+}
 
 // Locking processes detected via Win32 Restart Manager
 const lockingProcesses = ref<LockingProcess[]>([]);
@@ -562,17 +579,15 @@ const LARGE_THRESHOLD = 500 * 1024 * 1024; // 500 MB
 
 const categoryCounts = computed(() => {
   const all = apps.value.length;
-  let large = 0;
-  let x64 = 0;
-  let x86 = 0;
   let user = 0;
+  let machine = 0;
+  let large = 0;
   for (const a of apps.value) {
-    if (a.size_bytes >= LARGE_THRESHOLD) large++;
-    if (a.arch === "x64") x64++;
-    if (a.arch === "x86") x86++;
     if (a.scope === "User") user++;
+    else machine++;
+    if (a.size_bytes >= LARGE_THRESHOLD) large++;
   }
-  return { all, large, x64, x86, user, uwp: uwpApps.value.length };
+  return { all, user, machine, large, uwp: uwpApps.value.length };
 });
 
 const filteredUwpApps = computed(() => {
@@ -604,10 +619,9 @@ const filteredApps = computed(() => {
   const filter = archFilter.value;
 
   const list = apps.value.filter((app) => {
-    if (filter === "large" && app.size_bytes < LARGE_THRESHOLD) return false;
-    if (filter === "x64" && app.arch !== "x64") return false;
-    if (filter === "x86" && app.arch !== "x86") return false;
     if (filter === "user" && app.scope !== "User") return false;
+    if (filter === "machine" && app.scope !== "Machine") return false;
+    if (filter === "large" && app.size_bytes < LARGE_THRESHOLD) return false;
 
     if (!q) return true;
     return (
@@ -853,12 +867,24 @@ function openUninstallConfirm(app: InstalledApp) {
   cleanReport.value = null;
   monitorInfo.value = "";
   modalStage.value = "confirm";
-  // Pre-check whether the app is currently running before launching its uninstaller
-  if (app.install_location) {
+
+  // 1. Preflight check whether the official uninstaller binary still exists
+  invoke("preflight_check_uninstaller", { app }).catch((err) => {
+    if (activeApp.value?.id === app.id && modalStage.value === "confirm") {
+      uninstallerMissingMsg.value = String(err);
+    }
+  });
+
+  // 2. Pre-check running processes across both InstallLocation and associated AppData paths
+  const checkPaths = new Set<string>();
+  if (app.install_location) checkPaths.add(app.install_location);
+  for (const item of previewFileItems.value) {
+    checkPaths.add(item.path);
+  }
+  const pathList = [...checkPaths];
+  if (pathList.length > 0) {
     checkingLocks.value = true;
-    invoke<LockingProcess[]>("find_locking_processes", {
-      paths: [app.install_location],
-    })
+    invoke<LockingProcess[]>("find_locking_processes", { paths: pathList })
       .then((procs) => {
         if (activeApp.value?.id === app.id && modalStage.value === "confirm") {
           lockingProcesses.value = procs;
@@ -947,13 +973,23 @@ async function refreshLockingProcesses(items: ResidualItem[]) {
   }
 }
 
-async function handleKillLockingProcess(pid: number) {
+async function handleKillLockingProcess(proc: LockingProcess) {
   try {
-    await invoke("terminate_locking_process", { pid });
-    showToast(`已结束占用进程 (PID ${pid})`);
-    if (modalStage.value === "confirm" && activeApp.value?.install_location) {
+    await invoke("terminate_locking_process", {
+      pid: proc.pid,
+      serviceName: proc.service_name || null,
+    });
+    showToast(
+      proc.service_name
+        ? `已停止服务 ${proc.service_name} 并结束进程 (PID ${proc.pid})`
+        : `已结束占用进程 (PID ${proc.pid})`
+    );
+    if (modalStage.value === "confirm" && activeApp.value) {
+      const paths = new Set<string>();
+      if (activeApp.value.install_location) paths.add(activeApp.value.install_location);
+      previewFileItems.value.forEach((i) => paths.add(i.path));
       lockingProcesses.value = await invoke<LockingProcess[]>("find_locking_processes", {
-        paths: [activeApp.value.install_location],
+        paths: [...paths],
       });
     } else {
       await refreshLockingProcesses(residuals.value);
@@ -966,15 +1002,21 @@ async function handleKillLockingProcess(pid: number) {
 async function handleKillAllLockingProcesses() {
   for (const proc of [...lockingProcesses.value]) {
     try {
-      await invoke("terminate_locking_process", { pid: proc.pid });
+      await invoke("terminate_locking_process", {
+        pid: proc.pid,
+        serviceName: proc.service_name || null,
+      });
     } catch {
       // continue killing remaining
     }
   }
-  showToast("已尝试结束所有占用进程");
-  if (modalStage.value === "confirm" && activeApp.value?.install_location) {
+  showToast("已尝试停止关联服务并结束所有占用进程");
+  if (modalStage.value === "confirm" && activeApp.value) {
+    const paths = new Set<string>();
+    if (activeApp.value.install_location) paths.add(activeApp.value.install_location);
+    previewFileItems.value.forEach((i) => paths.add(i.path));
     lockingProcesses.value = await invoke<LockingProcess[]>("find_locking_processes", {
-      paths: [activeApp.value.install_location],
+      paths: [...paths],
     });
   } else {
     await refreshLockingProcesses(residuals.value);
@@ -1212,10 +1254,9 @@ onBeforeUnmount(() => {
           <button
             v-for="nav in [
               { key: 'all', label: '全部应用', count: categoryCounts.all, icon: Boxes },
-              { key: 'large', label: '大型应用', count: categoryCounts.large, icon: HardDrive },
-              { key: 'x64', label: '64 位架构', count: categoryCounts.x64, icon: Cpu },
-              { key: 'x86', label: '32 位架构', count: categoryCounts.x86, icon: Layers },
               { key: 'user', label: '当前用户', count: categoryCounts.user, icon: User },
+              { key: 'machine', label: '所有用户', count: categoryCounts.machine, icon: Users },
+              { key: 'large', label: '大型应用', count: categoryCounts.large, icon: HardDrive },
               { key: 'uwp', label: '商店应用', count: categoryCounts.uwp, icon: ShoppingBag },
             ] as const"
             :key="nav.key"
@@ -2116,7 +2157,12 @@ onBeforeUnmount(() => {
                   <button
                     @click="handleOpenFolder(selectedApp.install_location)"
                     :disabled="!selectedApp.install_location"
-                    class="py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    :title="
+                      selectedApp.install_location
+                        ? `打开安装目录：${selectedApp.install_location}`
+                        : '该软件未在注册表中记录安装目录'
+                    "
+                    class="py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                     :class="
                       isDark
                         ? 'bg-zinc-800/80 border-zinc-700/80 text-zinc-200 hover:bg-zinc-800'
@@ -2128,6 +2174,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     @click="handleJumpRegistry(selectedApp.full_registry_path)"
+                    :title="`在 Regedit 中打开：${selectedApp.full_registry_path}`"
                     class="py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                     :class="
                       isDark
@@ -2150,6 +2197,68 @@ onBeforeUnmount(() => {
                     <Sparkles class="w-3.5 h-3.5 text-blue-500 shrink-0" />
                     <span>仅扫残留</span>
                   </button>
+                </div>
+
+                <!-- Collapsible Detailed Metadata -->
+                <div
+                  class="rounded-xl border text-[11px] overflow-hidden"
+                  :class="isDark ? 'bg-[#1D1D21] border-zinc-800' : 'bg-white border-zinc-200/70'"
+                >
+                  <button
+                    @click="showAppMeta = !showAppMeta"
+                    class="w-full px-3 py-2 flex items-center justify-between cursor-pointer transition"
+                    :class="isDark ? 'hover:bg-zinc-800/50 text-zinc-300' : 'hover:bg-zinc-50 text-zinc-600'"
+                  >
+                    <span class="font-medium">详细元信息（版本 / 路径 / 卸载命令）</span>
+                    <ChevronDown v-if="showAppMeta" class="w-3.5 h-3.5 opacity-60" />
+                    <ChevronRight v-else class="w-3.5 h-3.5 opacity-60" />
+                  </button>
+                  <div
+                    v-if="showAppMeta"
+                    class="px-3 pb-2.5 pt-1.5 border-t space-y-2"
+                    :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">版本号 / 类型</span>
+                      <span class="font-mono truncate">
+                        {{ selectedApp.version || "未记录" }} ·
+                        {{ selectedApp.is_msi ? "MSI 安装包" : "标准桌面程序" }}
+                      </span>
+                    </div>
+                    <div v-if="selectedApp.install_location" class="space-y-0.5">
+                      <div class="flex items-center justify-between">
+                        <span :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">安装路径</span>
+                        <button
+                          @click="copyText(selectedApp.install_location, '安装路径')"
+                          class="text-blue-500 hover:underline cursor-pointer"
+                        >
+                          复制
+                        </button>
+                      </div>
+                      <div class="font-mono text-[10.5px] break-all opacity-80">
+                        {{ selectedApp.install_location }}
+                      </div>
+                    </div>
+                    <div class="space-y-0.5">
+                      <div class="flex items-center justify-between">
+                        <span :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">卸载命令</span>
+                        <button
+                          @click="
+                            copyText(
+                              selectedApp.uninstall_string || selectedApp.quiet_uninstall_string,
+                              '卸载命令'
+                            )
+                          "
+                          class="text-blue-500 hover:underline cursor-pointer"
+                        >
+                          复制
+                        </button>
+                      </div>
+                      <div class="font-mono text-[10.5px] break-all opacity-80">
+                        {{ selectedApp.uninstall_string || selectedApp.quiet_uninstall_string || "—" }}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2191,50 +2300,110 @@ onBeforeUnmount(() => {
                 未发现额外分散目录
               </div>
 
-              <div v-else class="flex-1 overflow-y-auto space-y-1.5 pr-1">
-                <div
-                  v-for="item in previewResiduals"
-                  :key="item.id"
-                  @click="
-                    item.kind === 'Directory' || item.kind === 'File'
-                      ? handleOpenFolder(item.path)
-                      : handleJumpRegistry(item.path)
-                  "
-                  class="group p-2 rounded-xl border transition cursor-pointer flex items-start gap-2.5"
-                  :class="
-                    isDark
-                      ? 'bg-[#1D1D21] border-zinc-800/90 hover:border-zinc-700'
-                      : 'bg-white border-zinc-200/70 hover:border-blue-300 shadow-[0_1px_2px_rgba(0,0,0,0.02)]'
-                  "
-                  title="点击直接打开所在位置"
-                >
-                  <div class="mt-0.5 shrink-0">
-                    <Folder v-if="item.kind === 'Directory'" class="w-3.5 h-3.5 text-amber-500" />
-                    <FileText v-else-if="item.kind === 'File'" class="w-3.5 h-3.5 text-blue-500" />
-                    <Database v-else class="w-3.5 h-3.5 text-emerald-500" />
+              <div v-else class="flex-1 overflow-y-auto space-y-2.5 pr-1">
+                <!-- Disk Files & Directories Group -->
+                <div v-if="previewFileItems.length > 0" class="space-y-1.5">
+                  <div
+                    class="text-[10.5px] font-medium px-0.5 flex items-center justify-between"
+                    :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+                  >
+                    <span>磁盘文件与目录</span>
+                    <span class="font-mono">{{ previewFileItems.length }}</span>
                   </div>
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center justify-between gap-2">
-                      <span
+                  <div
+                    v-for="item in previewFileItems"
+                    :key="item.id"
+                    @click="handleOpenFolder(item.path)"
+                    class="group p-2 rounded-xl border transition cursor-pointer flex items-start gap-2"
+                    :class="
+                      isDark
+                        ? 'bg-[#1D1D21] border-zinc-800/90 hover:border-zinc-700'
+                        : 'bg-white border-zinc-200/70 hover:border-blue-300 shadow-[0_1px_2px_rgba(0,0,0,0.02)]'
+                    "
+                    :title="`${item.path}（点击打开目录）`"
+                  >
+                    <div class="mt-0.5 shrink-0">
+                      <Folder v-if="item.kind === 'Directory'" class="w-3.5 h-3.5 text-amber-500" />
+                      <FileText v-else class="w-3.5 h-3.5 text-blue-500" />
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center justify-between gap-1.5">
+                        <span
+                          class="text-[11px] font-medium truncate"
+                          :class="isDark ? 'text-zinc-300' : 'text-zinc-700'"
+                        >
+                          {{ formatPreviewReason(item.reason) }}
+                        </span>
+                        <span
+                          v-if="item.size_bytes > 0"
+                          class="text-[10.5px] font-mono shrink-0"
+                          :class="isDark ? 'text-zinc-400' : 'text-zinc-500'"
+                        >
+                          {{ formatBytes(item.size_bytes) }}
+                        </span>
+                      </div>
+                      <div
+                        class="text-[10.5px] font-mono truncate mt-0.5"
+                        :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+                      >
+                        {{ item.path }}
+                      </div>
+                    </div>
+                    <button
+                      @click.stop="copyText(item.path, '路径')"
+                      class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-zinc-500/15 shrink-0 cursor-pointer transition"
+                      title="复制路径"
+                    >
+                      <Copy class="w-3 h-3 opacity-70" />
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Registry Entries Group -->
+                <div v-if="previewRegItems.length > 0" class="space-y-1.5">
+                  <div
+                    class="text-[10.5px] font-medium px-0.5 flex items-center justify-between"
+                    :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+                  >
+                    <span>注册表项与键值</span>
+                    <span class="font-mono">{{ previewRegItems.length }}</span>
+                  </div>
+                  <div
+                    v-for="item in previewRegItems"
+                    :key="item.id"
+                    @click="handleJumpRegistry(item.path)"
+                    class="group p-2 rounded-xl border transition cursor-pointer flex items-start gap-2"
+                    :class="
+                      isDark
+                        ? 'bg-[#1D1D21] border-zinc-800/90 hover:border-zinc-700'
+                        : 'bg-white border-zinc-200/70 hover:border-blue-300 shadow-[0_1px_2px_rgba(0,0,0,0.02)]'
+                    "
+                    :title="`${item.path}（点击在注册表编辑器中定位）`"
+                  >
+                    <div class="mt-0.5 shrink-0">
+                      <Database class="w-3.5 h-3.5 text-emerald-500" />
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div
                         class="text-[11px] font-medium truncate"
                         :class="isDark ? 'text-zinc-300' : 'text-zinc-700'"
                       >
                         {{ formatPreviewReason(item.reason) }}
-                      </span>
-                      <span
-                        v-if="item.size_bytes > 0"
-                        class="text-[10.5px] font-mono shrink-0"
-                        :class="isDark ? 'text-zinc-400' : 'text-zinc-500'"
+                      </div>
+                      <div
+                        class="text-[10.5px] font-mono truncate mt-0.5"
+                        :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
                       >
-                        {{ formatBytes(item.size_bytes) }}
-                      </span>
+                        {{ item.path }}
+                      </div>
                     </div>
-                    <div
-                      class="text-[10.5px] font-mono truncate mt-0.5"
-                      :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+                    <button
+                      @click.stop="copyText(item.path, '注册表路径')"
+                      class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-zinc-500/15 shrink-0 cursor-pointer transition"
+                      title="复制注册表路径"
                     >
-                      {{ item.path }}
-                    </div>
+                      <Copy class="w-3 h-3 opacity-70" />
+                    </button>
                   </div>
                 </div>
               </div>
@@ -2426,11 +2595,17 @@ onBeforeUnmount(() => {
                   :class="isDark ? 'bg-zinc-900/80 border-amber-500/30' : 'bg-white border-amber-300/80'"
                 >
                   <span class="font-medium">{{ proc.app_name }}</span>
+                  <span
+                    v-if="proc.service_name"
+                    class="px-1 rounded text-[10px] bg-blue-500/15 text-blue-500"
+                  >
+                    服务: {{ proc.service_name }}
+                  </span>
                   <span class="font-mono opacity-60">PID {{ proc.pid }}</span>
                   <button
-                    @click="handleKillLockingProcess(proc.pid)"
+                    @click="handleKillLockingProcess(proc)"
                     class="text-red-500 hover:text-red-400 cursor-pointer"
-                    title="结束该进程"
+                    title="停止服务/结束该进程"
                   >
                     <OctagonX class="w-3.5 h-3.5" />
                   </button>
@@ -2568,6 +2743,20 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-else>
+            <!-- Prominent Force Removal Mode Banner -->
+            <div
+              v-if="isForceMode"
+              class="px-5 py-2.5 border-b text-xs flex items-center gap-2 font-medium"
+              :class="
+                isDark
+                  ? 'bg-red-500/15 border-red-500/30 text-red-300'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              "
+            >
+              <Zap class="w-4 h-4 shrink-0" />
+              <span>强制卸载模式：将跳过官方卸载程序，直接彻底清除下方勾选的软件目录与注册表项，请核对后再清理。</span>
+            </div>
+
             <!-- Locking Processes Warning Panel (Win32 Restart Manager) -->
             <div
               v-if="checkingLocks || lockingProcesses.length > 0"
@@ -2607,11 +2796,17 @@ onBeforeUnmount(() => {
                     "
                   >
                     <span class="font-medium">{{ proc.app_name }}</span>
+                    <span
+                      v-if="proc.service_name"
+                      class="px-1 rounded text-[10px] bg-blue-500/15 text-blue-500"
+                    >
+                      服务: {{ proc.service_name }}
+                    </span>
                     <span class="font-mono opacity-60">PID {{ proc.pid }}</span>
                     <button
-                      @click="handleKillLockingProcess(proc.pid)"
+                      @click="handleKillLockingProcess(proc)"
                       class="ml-0.5 text-red-500 hover:text-red-400 cursor-pointer"
-                      title="立即结束该进程"
+                      title="停止服务并结束该进程"
                     >
                       <OctagonX class="w-3.5 h-3.5" />
                     </button>
