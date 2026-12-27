@@ -1,6 +1,6 @@
 [package]
 name = "wispdrop"
-version = "1.0.0"
+version = "1.0.1"
 description = "Wispdrop (净卸) - Fast, lightweight Windows Uninstaller & Residual Cleaner"
 authors = ["Wispdrop"]
 edition = "2021"

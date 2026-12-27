@@ -731,6 +731,7 @@ function onRowContextMenu(e: MouseEvent, app: InstalledApp) {
 
 function closeContextMenu() {
   if (ctxMenu.value.visible) ctxMenu.value.visible = false;
+  if (exportMenuOpen.value) exportMenuOpen.value = false;
 }
 
 async function handleOpenFolder(path: string) {
@@ -1244,7 +1245,7 @@ onBeforeUnmount(() => {
       <!-- Unified Frameless Top Bar -->
       <header
         data-tauri-drag-region
-        class="h-13 px-4 flex items-center justify-between gap-3 border-b shrink-0 transition-colors"
+        class="relative z-30 h-13 px-4 flex items-center justify-between gap-3 border-b shrink-0 transition-colors"
         :class="
           isDark
             ? 'bg-[#1C1C20] border-zinc-800/80'
