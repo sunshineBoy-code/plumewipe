@@ -77,6 +77,14 @@ pub struct AppSizeUpdate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanProgress {
+    pub percent: u8,
+    pub stage: String,
+    pub current_target: String,
+    pub found_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LockingProcess {
     pub pid: u32,
     pub app_name: String,

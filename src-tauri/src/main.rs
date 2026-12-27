@@ -166,10 +166,23 @@ fn skip_uninstall_wait(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-async fn scan_residuals(app: InstalledApp) -> Result<Vec<ResidualItem>, String> {
-    tauri::async_runtime::spawn_blocking(move || residuals::scan_app_residuals(&app))
-        .await
-        .map_err(|e| format!("残留扫描任务异常: {}", e))
+async fn scan_residuals(
+    app: InstalledApp,
+    emit_progress: Option<bool>,
+    app_handle: AppHandle,
+) -> Result<Vec<ResidualItem>, String> {
+    let should_emit = emit_progress.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if should_emit {
+            residuals::scan_app_residuals_with_progress(&app, |progress| {
+                let _ = app_handle.emit("residual-scan-progress", progress);
+            })
+        } else {
+            residuals::scan_app_residuals(&app)
+        }
+    })
+    .await
+    .map_err(|e| format!("残留扫描任务异常: {}", e))
 }
 
 #[tauri::command]
@@ -190,11 +203,13 @@ async fn clean_residuals(
     targets: Vec<CleanTarget>,
     schedule_reboot_on_lock: Option<bool>,
     use_recycle_bin: Option<bool>,
+    backup_registry: Option<bool>,
 ) -> Result<CleanReport, String> {
     let allow_reboot_del = schedule_reboot_on_lock.unwrap_or(true);
     let recycle = use_recycle_bin.unwrap_or(false);
+    let backup = backup_registry.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        residuals::clean_selected_residuals(&app_name, &targets, allow_reboot_del, recycle)
+        residuals::clean_selected_residuals(&app_name, &targets, allow_reboot_del, recycle, backup)
     })
     .await
     .map_err(|e| format!("清理任务异常: {}", e))

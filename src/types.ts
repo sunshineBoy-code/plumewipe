@@ -99,6 +99,13 @@ export interface DownloadProgress {
   percent: number;
 }
 
+export interface ScanProgress {
+  percent: number;
+  stage: string;
+  current_target: string;
+  found_count: number;
+}
+
 export interface CleanHistoryRecord {
   id: string;
   timestamp: string;

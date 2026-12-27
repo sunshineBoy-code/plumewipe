@@ -56,6 +56,7 @@ import type {
   InstalledApp,
   LockingProcess,
   ResidualItem,
+  ScanProgress,
   SortField,
   SortOrder,
   ThemeMode,
@@ -142,6 +143,21 @@ function toggleRecycleBin() {
   localStorage.setItem("plumewipe_recycle_bin", useRecycleBin.value ? "true" : "false");
 }
 
+// Registry .reg backup option before deleting registry keys (default OFF, persisted in localStorage)
+const backupRegistry = ref(localStorage.getItem("plumewipe_backup_registry") === "true");
+function toggleBackupRegistry() {
+  backupRegistry.value = !backupRegistry.value;
+  localStorage.setItem("plumewipe_backup_registry", backupRegistry.value ? "true" : "false");
+}
+
+// Live residual & registry scan progress
+const scanProgress = ref<ScanProgress>({
+  percent: 0,
+  stage: "正在准备扫描...",
+  current_target: "",
+  found_count: 0,
+});
+
 // Anti-jump batched size updates from Phase 2 background scanner
 const pendingSizeUpdates = new Map<string, number>();
 let sizeFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -161,6 +177,7 @@ function flushPendingSizes() {
 let unlistenSizeUpdated: UnlistenFn | null = null;
 let unlistenSizesDone: UnlistenFn | null = null;
 let unlistenDownloadProgress: UnlistenFn | null = null;
+let unlistenScanProgress: UnlistenFn | null = null;
 
 // Bulk multi-select uninstall state
 const bulkMode = ref(false);
@@ -1026,8 +1043,17 @@ async function handleKillAllLockingProcesses() {
 async function runResidualScanOnly(app: InstalledApp) {
   modalStage.value = "scanning";
   lockingProcesses.value = [];
+  scanProgress.value = {
+    percent: 0,
+    stage: "正在初始化残留与注册表扫描...",
+    current_target: "",
+    found_count: 0,
+  };
   try {
-    const found = await invoke<ResidualItem[]>("scan_residuals", { app });
+    const found = await invoke<ResidualItem[]>("scan_residuals", {
+      app,
+      emitProgress: true,
+    });
     residuals.value = found;
     const preselected = new Set<string>();
     for (const item of found) {
@@ -1082,6 +1108,7 @@ async function executeCleanResiduals() {
       targets,
       scheduleRebootOnLock: true,
       useRecycleBin: useRecycleBin.value,
+      backupRegistry: backupRegistry.value,
     });
     cleanReport.value = report;
     modalStage.value = "report";
@@ -1173,6 +1200,9 @@ onMounted(async () => {
   unlistenDownloadProgress = await listen<DownloadProgress>("update-download-progress", (event) => {
     downloadProgress.value = event.payload;
   });
+  unlistenScanProgress = await listen<ScanProgress>("residual-scan-progress", (event) => {
+    scanProgress.value = event.payload;
+  });
 
   loadApps();
   loadUwpApps();
@@ -1193,6 +1223,7 @@ onBeforeUnmount(() => {
   if (unlistenSizeUpdated) unlistenSizeUpdated();
   if (unlistenSizesDone) unlistenSizesDone();
   if (unlistenDownloadProgress) unlistenDownloadProgress();
+  if (unlistenScanProgress) unlistenScanProgress();
   window.removeEventListener("click", closeContextMenu);
   window.removeEventListener("keydown", handleGlobalKeydown);
 });
@@ -2709,17 +2740,66 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Stage: Scanning / Cleaning -->
+        <!-- Stage: Scanning -->
         <div
-          v-else-if="modalStage === 'scanning' || modalStage === 'cleaning'"
+          v-else-if="modalStage === 'scanning'"
+          class="p-8 space-y-4"
+        >
+          <div class="flex items-center justify-center gap-2.5">
+            <Loader2 class="w-5 h-5 text-blue-500 animate-spin shrink-0" />
+            <div class="text-sm font-semibold">正在深度扫描磁盘目录与注册表残留</div>
+          </div>
+
+          <div class="max-w-md mx-auto space-y-2">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium truncate pr-2" :class="isDark ? 'text-zinc-300' : 'text-zinc-700'">
+                {{ scanProgress.stage }}
+              </span>
+              <div class="flex items-center gap-2 shrink-0 font-mono">
+                <span
+                  v-if="scanProgress.found_count > 0"
+                  class="text-[11px] px-1.5 py-0.2 rounded-md"
+                  :class="isDark ? 'bg-blue-500/15 text-blue-300' : 'bg-blue-50 text-blue-600'"
+                >
+                  已发现 {{ scanProgress.found_count }} 项
+                </span>
+                <span class="text-blue-500 font-semibold tabular-nums">
+                  {{ scanProgress.percent }}%
+                </span>
+              </div>
+            </div>
+
+            <div
+              class="w-full h-2 rounded-full overflow-hidden"
+              :class="isDark ? 'bg-zinc-800' : 'bg-zinc-200'"
+            >
+              <div
+                class="h-full bg-blue-500 rounded-full transition-all duration-150"
+                :style="{ width: `${Math.max(4, scanProgress.percent)}%` }"
+              />
+            </div>
+
+            <div
+              class="text-[11px] font-mono truncate h-4 text-center"
+              :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+              :title="scanProgress.current_target"
+            >
+              {{ scanProgress.current_target || "正在扫描系统路径..." }}
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage: Cleaning -->
+        <div
+          v-else-if="modalStage === 'cleaning'"
           class="p-10 text-center space-y-3"
         >
           <Loader2 class="w-8 h-8 text-blue-500 animate-spin mx-auto" />
           <div class="text-sm font-medium">
             {{
-              modalStage === "scanning"
-                ? "正在深度扫描磁盘目录与注册表残留..."
-                : "正在自动备份注册表并清理所选残留..."
+              backupRegistry
+                ? "正在备份注册表并清理所选残留..."
+                : "正在清理所选残留文件与注册表项..."
             }}
           </div>
         </div>
@@ -2918,7 +2998,7 @@ onBeforeUnmount(() => {
               class="px-5 py-3.5 border-t flex items-center justify-between gap-4"
               :class="isDark ? 'border-zinc-800 bg-zinc-900/50' : 'border-zinc-100 bg-zinc-50/80'"
             >
-              <div class="flex flex-col gap-1">
+              <div class="flex flex-col gap-1.5">
                 <label class="flex items-center gap-2 text-xs cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -2930,13 +3010,17 @@ onBeforeUnmount(() => {
                     删除文件时移入回收站（便于误删恢复）
                   </span>
                 </label>
-                <div
-                  class="text-[11px] flex items-center gap-1.5"
-                  :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
-                >
-                  <ShieldCheck class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                  <span>注册表清理前始终自动导出 .reg 备份</span>
-                </div>
+                <label class="flex items-center gap-2 text-xs cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    :checked="backupRegistry"
+                    @change="toggleBackupRegistry"
+                    class="rounded accent-blue-600"
+                  />
+                  <span :class="isDark ? 'text-zinc-300' : 'text-zinc-600'">
+                    清理注册表前导出 .reg 备份
+                  </span>
+                </label>
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <button
@@ -3439,6 +3523,19 @@ onBeforeUnmount(() => {
               type="checkbox"
               :checked="useRecycleBin"
               @change="toggleRecycleBin"
+              class="w-4 h-4 accent-blue-600 cursor-pointer"
+            />
+          </div>
+
+          <div class="border-t pt-4 flex items-center justify-between gap-4" :class="isDark ? 'border-zinc-800' : 'border-zinc-100'">
+            <div>
+              <div class="font-medium text-[13px]">清理注册表前默认导出 .reg 备份</div>
+              <div class="opacity-60 mt-0.5">默认关闭；开启后删除注册表残留前会自动导出 .reg 文件到备份目录</div>
+            </div>
+            <input
+              type="checkbox"
+              :checked="backupRegistry"
+              @change="toggleBackupRegistry"
               class="w-4 h-4 accent-blue-600 cursor-pointer"
             />
           </div>

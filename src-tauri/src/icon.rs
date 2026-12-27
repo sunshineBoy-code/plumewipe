@@ -66,6 +66,7 @@ pub fn expand_env_vars(input: &str) -> String {
         ("%LOCALAPPDATA%", std::env::var("LOCALAPPDATA").unwrap_or_default()),
         ("%APPDATA%", std::env::var("APPDATA").unwrap_or_default()),
         ("%USERPROFILE%", std::env::var("USERPROFILE").unwrap_or_default()),
+        ("%PUBLIC%", std::env::var("PUBLIC").unwrap_or_else(|_| "C:\\Users\\Public".into())),
     ];
     for (key, val) in vars {
         if !val.is_empty() && result.to_ascii_lowercase().contains(&key.to_ascii_lowercase()) {

@@ -1,6 +1,6 @@
 [package]
 name = "plumewipe"
-version = "1.2.0"
+version = "1.2.1"
 description = "Plumewipe (净卸) - Fast, lightweight Windows Uninstaller & Residual Cleaner"
 authors = ["Plumewipe"]
 edition = "2021"

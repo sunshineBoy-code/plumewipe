@@ -1,10 +1,11 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::UI::Shell::{
     SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
@@ -14,8 +15,10 @@ use winreg::enums::*;
 use winreg::{RegKey, HKEY};
 
 use crate::force_remove;
+use crate::icon::expand_env_vars;
 use crate::models::{
     CleanReport, CleanTarget, InstalledApp, ResidualConfidence, ResidualItem, ResidualKind,
+    ScanProgress,
 };
 use crate::scanner::{
     build_protected_roots, fast_directory_size, is_safe_specific_directory, trim_trailing_slashes,
@@ -73,10 +76,32 @@ struct MatchProfile {
 }
 
 pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
+    scan_app_residuals_with_progress(app, |_| {})
+}
+
+pub fn scan_app_residuals_with_progress<F>(
+    app: &InstalledApp,
+    mut on_progress: F,
+) -> Vec<ResidualItem>
+where
+    F: FnMut(ScanProgress),
+{
     let profile = build_match_profile(app);
     let protected_roots = build_protected_roots();
     let mut items: Vec<ResidualItem> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let found_count = Cell::new(0usize);
+
+    let emit = |cb: &mut F, percent: u8, stage: &str, current_target: &str| {
+        cb(ScanProgress {
+            percent,
+            stage: stage.to_string(),
+            current_target: current_target.to_string(),
+            found_count: found_count.get(),
+        });
+    };
+
+    emit(&mut on_progress, 2, "正在检查原软件安装目录...", &app.install_location);
 
     let mut push_item = |kind: ResidualKind,
                          path: String,
@@ -94,8 +119,9 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                 .to_ascii_lowercase()
         );
         if seen.insert(dedup_key.clone()) {
+            let next_id = items.len() + 1;
             items.push(ResidualItem {
-                id: format!("res_{}", items.len() + 1),
+                id: format!("res_{}", next_id),
                 kind,
                 path,
                 value_name,
@@ -103,6 +129,7 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                 confidence,
                 reason: reason.to_string(),
             });
+            found_count.set(next_id);
         }
     };
 
@@ -145,7 +172,15 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
         }
     }
 
-    for (root_dir, label) in &search_roots {
+    let root_total = search_roots.len().max(1);
+    for (root_idx, (root_dir, label)) in search_roots.iter().enumerate() {
+        let pct = 8 + ((root_idx * 27) / root_total) as u8;
+        emit(
+            &mut on_progress,
+            pct,
+            "正在扫描系统应用目录...",
+            &root_dir.to_string_lossy(),
+        );
         // 2a. Check direct children `<root>\<Child>`
         if let Ok(entries) = std::fs::read_dir(root_dir) {
             for entry in entries.flatten() {
@@ -215,40 +250,32 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
         }
     }
 
-    // 3. Start Menu & Desktop shortcuts
-    let mut shortcut_dirs: Vec<(PathBuf, &str)> = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        shortcut_dirs.push((
-            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
-            "当前用户开始菜单快捷方式",
-        ));
-    }
-    if let Ok(progdata) = std::env::var("ProgramData") {
-        shortcut_dirs.push((
-            PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"),
-            "系统公共开始菜单快捷方式",
-        ));
-    }
-    if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        shortcut_dirs.push((PathBuf::from(userprofile).join("Desktop"), "桌面快捷方式"));
-    }
-    shortcut_dirs.push((PathBuf::from(r"C:\Users\Public\Desktop"), "公共桌面快捷方式"));
+    // 3. Start Menu & Desktop shortcuts (including redirected OneDrive / custom Desktop folders)
+    let shortcut_dirs = collect_shortcut_dirs();
+    let sc_total = shortcut_dirs.len().max(1);
 
-    for (sc_dir, sc_label) in shortcut_dirs {
+    for (sc_idx, (sc_dir, sc_label)) in shortcut_dirs.into_iter().enumerate() {
+        let pct = 35 + ((sc_idx * 13) / sc_total) as u8;
+        emit(
+            &mut on_progress,
+            pct,
+            "正在扫描桌面与开始菜单快捷方式...",
+            &sc_dir.to_string_lossy(),
+        );
         let is_desktop = sc_label.contains("桌面");
         let Ok(entries) = std::fs::read_dir(&sc_dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_shortcut_file = ext == "lnk" || ext == "url";
+
             // On Desktop, NEVER touch normal user folders/files — only `.lnk` or `.url` shortcuts!
-            if is_desktop {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ext != "lnk" && ext != "url" {
-                    continue;
-                }
+            if is_desktop && !is_shortcut_file {
+                continue;
             }
 
             let stem = path
@@ -260,28 +287,41 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                 continue;
             }
 
-            let matched_top = !is_protected_shared_name(&stem.to_ascii_lowercase())
-                .then(|| match_name_confidence(&stem, &profile, false))
-                .flatten()
-                .is_none();
+            // Match by shortcut target path pointing inside app's InstallLocation (High confidence even if renamed!)
+            let target_matched = is_shortcut_file
+                && profile
+                    .install_location_lower
+                    .as_deref()
+                    .map(|loc| shortcut_points_to_install_location(&path, loc))
+                    .unwrap_or(false);
 
-            if matched_top {
-                if let Some(conf) = match_name_confidence(&stem, &profile, false) {
-                    let kind = if path.is_dir() {
-                        ResidualKind::Directory
-                    } else {
-                        ResidualKind::File
-                    };
-                    let sz = fast_directory_size(&path, 500);
-                    push_item(
-                        kind,
-                        trim_trailing_slashes(&path.to_string_lossy()),
-                        None,
-                        sz,
-                        conf,
-                        sc_label,
-                    );
-                }
+            let name_conf = if is_protected_shared_name(&stem.to_ascii_lowercase()) {
+                None
+            } else {
+                match_name_confidence(&stem, &profile, false)
+            };
+
+            let final_conf = if target_matched {
+                Some(ResidualConfidence::High)
+            } else {
+                name_conf
+            };
+
+            if let Some(conf) = final_conf {
+                let kind = if path.is_dir() {
+                    ResidualKind::Directory
+                } else {
+                    ResidualKind::File
+                };
+                let sz = fast_directory_size(&path, 500);
+                push_item(
+                    kind,
+                    trim_trailing_slashes(&path.to_string_lossy()),
+                    None,
+                    sz,
+                    conf,
+                    sc_label,
+                );
             } else if !is_desktop && path.is_dir() {
                 // Depth-2 scan inside Start Menu vendor subfolders (e.g. Start Menu\Programs\<Vendor>\<App>.lnk)
                 if let Ok(sub_entries) = std::fs::read_dir(&path) {
@@ -300,7 +340,17 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                             .and_then(|s| s.to_str())
                             .unwrap_or("")
                             .to_string();
-                        if let Some(conf) = match_name_confidence(&sub_stem, &profile, true) {
+                        let sub_target_matched = profile
+                            .install_location_lower
+                            .as_deref()
+                            .map(|loc| shortcut_points_to_install_location(&sub_path, loc))
+                            .unwrap_or(false);
+                        let sub_conf = if sub_target_matched {
+                            Some(ResidualConfidence::High)
+                        } else {
+                            match_name_confidence(&sub_stem, &profile, true)
+                        };
+                        if let Some(conf) = sub_conf {
                             let sz = sub_path.metadata().map(|m| m.len()).unwrap_or(0);
                             push_item(
                                 ResidualKind::File,
@@ -328,6 +378,12 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
     } else {
         (HKEY_CURRENT_USER, "HKEY_CURRENT_USER", KEY_READ)
     };
+    emit(
+        &mut on_progress,
+        50,
+        "正在检查卸载列表注册表项...",
+        &format!(r"{}\{}", hive_full, app.registry_subkey),
+    );
     // Note: for HKLM x86, registry_subkey already has `SOFTWARE\WOW6432Node\...`, so open with 64-bit view on explicit path
     if RegKey::predef(hkey)
         .open_subkey_with_flags(&app.registry_subkey, KEY_READ | KEY_WOW64_64KEY)
@@ -357,14 +413,41 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
         ),
     ];
 
-    for (root_hkey, hive_label, soft_subkey) in reg_software_roots {
+    let reg_root_count = reg_software_roots.len();
+    for (root_idx, (root_hkey, hive_label, soft_subkey)) in reg_software_roots.into_iter().enumerate()
+    {
+        let base_pct = 55 + (root_idx * 33) / reg_root_count;
+        let span_pct = 33 / reg_root_count;
+        let stage_label = format!(r"正在扫描注册表 {}\{}...", hive_label, soft_subkey);
+        emit(
+            &mut on_progress,
+            base_pct as u8,
+            &stage_label,
+            &format!(r"{}\{}", hive_label, soft_subkey),
+        );
+
         let root = RegKey::predef(root_hkey);
         let Ok(soft_key) = root.open_subkey_with_flags(soft_subkey, KEY_READ | KEY_WOW64_64KEY)
         else {
             continue;
         };
 
-        for key_name in soft_key.enum_keys().flatten() {
+        let subkeys: Vec<String> = soft_key.enum_keys().flatten().collect();
+        let total_keys = subkeys.len().max(1);
+        let mut last_emit = Instant::now();
+
+        for (k_idx, key_name) in subkeys.into_iter().enumerate() {
+            if k_idx % 20 == 0 || last_emit.elapsed() >= Duration::from_millis(25) {
+                let pct = base_pct + (k_idx * span_pct) / total_keys;
+                emit(
+                    &mut on_progress,
+                    (pct.min(88)) as u8,
+                    &stage_label,
+                    &format!(r"{}\{}\{}", hive_label, soft_subkey, key_name),
+                );
+                last_emit = Instant::now();
+            }
+
             let key_lower = key_name.to_ascii_lowercase();
 
             // Check `<Software>\<Publisher>\<AppName>`
@@ -440,7 +523,15 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
             ),
         ];
 
-        for (vhkey, vhive, vsub, reason) in value_locations {
+        let val_total = value_locations.len();
+        for (v_idx, (vhkey, vhive, vsub, reason)) in value_locations.into_iter().enumerate() {
+            let pct = 88 + ((v_idx * 10) / val_total) as u8;
+            emit(
+                &mut on_progress,
+                pct,
+                "正在检查自启动与系统缓存注册表值...",
+                &format!(r"{}\{}", vhive, vsub),
+            );
             if let Ok(k) =
                 RegKey::predef(vhkey).open_subkey_with_flags(vsub, KEY_READ | KEY_WOW64_64KEY)
             {
@@ -471,7 +562,114 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
         conf_ord.then_with(|| a.path.cmp(&b.path))
     });
 
+    emit(&mut on_progress, 100, "残留扫描完成", "");
+
     items
+}
+
+fn collect_shortcut_dirs() -> Vec<(PathBuf, &'static str)> {
+    let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut add_dir = |p: PathBuf, label: &'static str| {
+        if !p.is_dir() {
+            return;
+        }
+        let key = trim_trailing_slashes(&p.to_string_lossy()).to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            dirs.push((p, label));
+        }
+    };
+
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        add_dir(
+            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            "当前用户开始菜单快捷方式",
+        );
+    }
+    if let Ok(progdata) = std::env::var("ProgramData") {
+        add_dir(
+            PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            "系统公共开始菜单快捷方式",
+        );
+    }
+
+    // Real Desktop folder from Windows User Shell Folders (handles OneDrive / custom Desktop redirects)
+    if let Ok(usf) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        KEY_READ,
+    ) {
+        if let Ok(raw_desktop) = usf.get_value::<String, _>("Desktop") {
+            let expanded = expand_env_vars(&raw_desktop);
+            if !expanded.trim().is_empty() {
+                add_dir(PathBuf::from(expanded), "桌面快捷方式");
+            }
+        }
+    }
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        add_dir(PathBuf::from(&userprofile).join("Desktop"), "桌面快捷方式");
+        add_dir(
+            PathBuf::from(userprofile).join("OneDrive").join("Desktop"),
+            "桌面快捷方式",
+        );
+    }
+
+    // Common / Public Desktop folder
+    if let Ok(usf_lm) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        KEY_READ | KEY_WOW64_64KEY,
+    ) {
+        if let Ok(raw_common) = usf_lm.get_value::<String, _>("Common Desktop") {
+            let expanded = expand_env_vars(&raw_common);
+            if !expanded.trim().is_empty() {
+                add_dir(PathBuf::from(expanded), "公共桌面快捷方式");
+            }
+        }
+    }
+    if let Ok(public_dir) = std::env::var("PUBLIC") {
+        add_dir(PathBuf::from(public_dir).join("Desktop"), "公共桌面快捷方式");
+    }
+    add_dir(PathBuf::from(r"C:\Users\Public\Desktop"), "公共桌面快捷方式");
+
+    dirs
+}
+
+/// Checks whether a `.lnk` or `.url` shortcut file references a target inside `install_location_lower`
+fn shortcut_points_to_install_location(path: &Path, install_location_lower: &str) -> bool {
+    if install_location_lower.len() < 4 {
+        return false;
+    }
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+
+    let loc_with_slash = format!(r"{}\", install_location_lower);
+
+    // 1. Check ASCII / UTF-8 text (covers `.url` files and ANSI path fields inside `.lnk`)
+    let ascii_lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    if ascii_lower.contains(&loc_with_slash) {
+        return true;
+    }
+
+    // 2. Check UTF-16LE embedded strings inside `.lnk` binary format (covers Unicode & Chinese paths)
+    if bytes.len() >= 4 {
+        let mut u16_buf: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
+        for chunk in bytes.chunks_exact(2) {
+            u16_buf.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let utf16_lower = String::from_utf16_lossy(&u16_buf).to_ascii_lowercase();
+        if utf16_lower.contains(&loc_with_slash) {
+            return true;
+        }
+    }
+
+    false
 }
 
 pub fn clean_selected_residuals(
@@ -479,6 +677,7 @@ pub fn clean_selected_residuals(
     targets: &[CleanTarget],
     schedule_reboot_on_lock: bool,
     use_recycle_bin: bool,
+    backup_registry: bool,
 ) -> CleanReport {
     let protected_roots = build_protected_roots();
     let mut deleted_count = 0usize;
@@ -486,7 +685,7 @@ pub fn clean_selected_residuals(
     let mut scheduled_reboot_paths: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
-    // Prepare backup directory in %LOCALAPPDATA%\PureUninstaller\Backups\<timestamp>
+    // Prepare backup directory in %LOCALAPPDATA%\Plumewipe\Backups\<timestamp> ONLY when enabled
     let has_registry_targets = targets.iter().any(|t| {
         matches!(
             t.kind,
@@ -494,7 +693,7 @@ pub fn clean_selected_residuals(
         )
     });
 
-    let backup_dir_path: Option<PathBuf> = if has_registry_targets {
+    let backup_dir_path: Option<PathBuf> = if backup_registry && has_registry_targets {
         std::env::var("LOCALAPPDATA").ok().and_then(|local| {
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
