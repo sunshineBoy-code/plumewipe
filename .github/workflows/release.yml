@@ -75,6 +75,13 @@ jobs:
           if (-not (Test-Path $notesFile)) {
             "### 更新说明`n- 包含常规功能优化与问题修复，欢迎下载体验。" | Set-Content -Path $notesFile -Encoding UTF8
           }
+
+          # Generate SHA256SUMS.txt for release asset integrity verification
+          $hashes = Get-ChildItem "release-assets" -Filter "*.exe" | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $hashes | Set-Content -Path "release-assets/SHA256SUMS.txt" -Encoding ASCII
           Get-ChildItem release-assets
 
       - name: Publish GitHub Release
@@ -87,3 +94,4 @@ jobs:
           files: |
             release-assets/*-setup.exe
             release-assets/Wispdrop.exe
+            release-assets/SHA256SUMS.txt

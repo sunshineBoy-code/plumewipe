@@ -256,25 +256,63 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            if stem.is_empty() || is_protected_shared_name(&stem.to_ascii_lowercase()) {
+            if stem.is_empty() {
                 continue;
             }
 
-            if let Some(conf) = match_name_confidence(&stem, &profile, false) {
-                let kind = if path.is_dir() {
-                    ResidualKind::Directory
-                } else {
-                    ResidualKind::File
-                };
-                let sz = fast_directory_size(&path, 500);
-                push_item(
-                    kind,
-                    trim_trailing_slashes(&path.to_string_lossy()),
-                    None,
-                    sz,
-                    conf,
-                    sc_label,
-                );
+            let matched_top = !is_protected_shared_name(&stem.to_ascii_lowercase())
+                .then(|| match_name_confidence(&stem, &profile, false))
+                .flatten()
+                .is_none();
+
+            if matched_top {
+                if let Some(conf) = match_name_confidence(&stem, &profile, false) {
+                    let kind = if path.is_dir() {
+                        ResidualKind::Directory
+                    } else {
+                        ResidualKind::File
+                    };
+                    let sz = fast_directory_size(&path, 500);
+                    push_item(
+                        kind,
+                        trim_trailing_slashes(&path.to_string_lossy()),
+                        None,
+                        sz,
+                        conf,
+                        sc_label,
+                    );
+                }
+            } else if !is_desktop && path.is_dir() {
+                // Depth-2 scan inside Start Menu vendor subfolders (e.g. Start Menu\Programs\<Vendor>\<App>.lnk)
+                if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        let sub_ext = sub_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if sub_ext != "lnk" && sub_ext != "url" {
+                            continue;
+                        }
+                        let sub_stem = sub_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(conf) = match_name_confidence(&sub_stem, &profile, true) {
+                            let sz = sub_path.metadata().map(|m| m.len()).unwrap_or(0);
+                            push_item(
+                                ResidualKind::File,
+                                trim_trailing_slashes(&sub_path.to_string_lossy()),
+                                None,
+                                sz,
+                                conf,
+                                sc_label,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -495,12 +533,13 @@ pub fn clean_selected_residuals(
                 let del_res = if use_recycle_bin {
                     move_to_recycle_bin(p)
                 } else {
-                    std::fs::remove_dir_all(p).map_err(|e| e.to_string())
+                    std::fs::remove_dir_all(p).map_err(|e| friendly_io_err(&e))
                 };
                 match del_res {
                     Ok(_) => {
                         deleted_count += 1;
                         freed_bytes = freed_bytes.saturating_add(sz);
+                        try_remove_empty_parent_dir(p, &protected_roots);
                     }
                     Err(e) => {
                         if schedule_reboot_on_lock && force_remove::schedule_delete_on_reboot(p) {
@@ -528,7 +567,7 @@ pub fn clean_selected_residuals(
                 let del_res = if use_recycle_bin {
                     move_to_recycle_bin(p)
                 } else {
-                    std::fs::remove_file(p).map_err(|e| e.to_string())
+                    std::fs::remove_file(p).map_err(|e| friendly_io_err(&e))
                 };
                 match del_res {
                     Ok(_) => {
@@ -589,6 +628,32 @@ pub fn clean_selected_residuals(
         backup_dir: backup_str,
         scheduled_reboot_paths,
         errors,
+    }
+}
+
+fn friendly_io_err(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(5) => "权限不足，请确认以管理员身份运行".into(),
+        Some(32) | Some(33) => "文件正被其他进程占用".into(),
+        Some(2) | Some(3) => "目标路径不存在".into(),
+        Some(145) => "目录非空（内部仍有文件被占用）".into(),
+        _ => e.to_string(),
+    }
+}
+
+fn try_remove_empty_parent_dir(deleted_path: &Path, protected_roots: &HashSet<String>) {
+    let Some(parent) = deleted_path.parent() else {
+        return;
+    };
+    let parent_str = trim_trailing_slashes(&parent.to_string_lossy());
+    let parent_lower = parent_str.to_ascii_lowercase();
+    if protected_roots.contains(&parent_lower) || !is_safe_specific_directory(&parent_str) {
+        return;
+    }
+    if let Ok(mut rd) = std::fs::read_dir(parent) {
+        if rd.next().is_none() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 }
 
@@ -653,7 +718,7 @@ fn delete_registry_key_full(full_path: &str) -> Result<(), String> {
     let (hkey, subkey) = split_hive_and_subkey(full_path)?;
     let root = RegKey::predef(hkey);
     root.delete_subkey_all(subkey)
-        .map_err(|e| e.to_string())
+        .map_err(|e| friendly_io_err(&e))
 }
 
 fn delete_registry_value_full(full_key_path: &str, value_name: &str) -> Result<(), String> {
@@ -661,8 +726,9 @@ fn delete_registry_value_full(full_key_path: &str, value_name: &str) -> Result<(
     let root = RegKey::predef(hkey);
     let key = root
         .open_subkey_with_flags(subkey, KEY_SET_VALUE | KEY_WOW64_64KEY)
-        .map_err(|e| e.to_string())?;
-    key.delete_value(value_name).map_err(|e| e.to_string())
+        .map_err(|e| friendly_io_err(&e))?;
+    key.delete_value(value_name)
+        .map_err(|e| friendly_io_err(&e))
 }
 
 fn clear_readonly_recursive(path: &Path) {
