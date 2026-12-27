@@ -296,11 +296,11 @@ fn acquire_single_instance_or_focus() -> bool {
             .collect()
     };
 
-    let mutex_name = to_wide("Local\\Wispdrop_SingleInstance_Mutex");
+    let mutex_name = to_wide("Local\\Plumewipe_SingleInstance_Mutex");
     unsafe {
         let handle = CreateMutexW(null(), 1, mutex_name.as_ptr());
         if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let title = to_wide("净卸 · Wispdrop");
+            let title = to_wide("净卸 · Plumewipe");
             let hwnd = FindWindowW(null(), title.as_ptr());
             if !hwnd.is_null() {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -351,7 +351,7 @@ fn main() {
             open_external_url,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Wispdrop");
+        .expect("error while running Plumewipe");
 }
 
 #[cfg(test)]
