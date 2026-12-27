@@ -53,3 +53,12 @@ pub fn save_size_cache(map: &HashMap<String, CachedSizeEntry>) {
         let _ = std::fs::write(path, json);
     }
 }
+
+pub fn clear_size_cache() -> Result<(), String> {
+    if let Some(path) = cache_file_path() {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| format!("清除体积缓存失败: {}", e))?;
+        }
+    }
+    Ok(())
+}
