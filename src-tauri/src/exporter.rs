@@ -84,7 +84,7 @@ pub fn export_app_list(
         "md" | "markdown" => {
             let total_bytes: u64 = apps.iter().map(|a| a.size_bytes).sum();
             let mut out = format!(
-                "# 装机软件清单（净卸 · Wispdrop 导出）\n\n> 桌面应用：**{} 款**（总计 **{}**） · 商店 UWP 应用：**{} 款**\n\n## 桌面应用\n\n| 软件名称 | 版本 | 发行商 | 架构 | 占用大小 | 安装日期 |\n| :--- | :--- | :--- | :---: | ---: | :---: |\n",
+                "# 装机软件清单（净卸 · Plumewipe 导出）\n\n> 桌面应用：**{} 款**（总计 **{}**） · 商店 UWP 应用：**{} 款**\n\n## 桌面应用\n\n| 软件名称 | 版本 | 发行商 | 架构 | 占用大小 | 安装日期 |\n| :--- | :--- | :--- | :---: | ---: | :---: |\n",
                 apps.len(),
                 format_size(total_bytes),
                 uwp_apps.len()
@@ -144,7 +144,7 @@ pub fn export_app_list(
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>装机软件清单 - 净卸 · Wispdrop</title>
+<title>装机软件清单 - 净卸 · Plumewipe</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Microsoft YaHei UI", sans-serif; background: #f5f5f7; color: #18181b; margin: 0; padding: 32px; }}
   .wrap {{ max-width: 1080px; margin: 0 auto; background: #fff; border-radius: 16px; border: 1px solid #e4e4e7; padding: 28px; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }}
@@ -161,7 +161,7 @@ pub fn export_app_list(
 </head>
 <body>
   <div class="wrap">
-    <h1>装机软件清单（净卸 · Wispdrop）</h1>
+    <h1>装机软件清单（净卸 · Plumewipe）</h1>
     <div class="meta">桌面应用 {} 款（总占用 {}） · Windows 商店应用 {} 款</div>
     <table>
       <thead><tr><th>软件名称</th><th>版本</th><th>发行商</th><th>类型</th><th class="num">占用大小</th><th class="num">安装日期</th></tr></thead>
@@ -179,7 +179,7 @@ pub fn export_app_list(
         }
     };
 
-    let filename = format!("Wispdrop_软件清单_{}.{}", ts, ext);
+    let filename = format!("Plumewipe_软件清单_{}.{}", ts, ext);
     let out_path = desktop.join(filename);
     std::fs::write(&out_path, content).map_err(|e| format!("写入导出文件失败: {}", e))?;
     Ok(out_path.to_string_lossy().to_string())

@@ -2143,6 +2143,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "plumewipe"
+version = "1.1.1"
+dependencies = [
+ "base64 0.22.1",
+ "jwalk",
+ "png 0.17.16",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "windows-sys 0.59.0",
+ "winreg 0.52.0",
+]
+
+[[package]]
 name = "png"
 version = "0.17.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4032,22 +4048,6 @@ checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "wispdrop"
-version = "1.1.0"
-dependencies = [
- "base64 0.22.1",
- "jwalk",
- "png 0.17.16",
- "rayon",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "windows-sys 0.59.0",
- "winreg 0.52.0",
 ]
 
 [[package]]

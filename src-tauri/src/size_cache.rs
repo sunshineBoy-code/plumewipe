@@ -14,7 +14,7 @@ fn cache_file_path() -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").ok()?;
     Some(
         PathBuf::from(local)
-            .join("Wispdrop")
+            .join("Plumewipe")
             .join("size_cache.json"),
     )
 }

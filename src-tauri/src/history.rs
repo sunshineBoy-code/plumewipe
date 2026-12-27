@@ -16,7 +16,7 @@ pub struct CleanHistoryRecord {
 
 pub fn backups_root_dir() -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").ok()?;
-    let dir = PathBuf::from(local).join("Wispdrop").join("Backups");
+    let dir = PathBuf::from(local).join("Plumewipe").join("Backups");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir)
 }
@@ -25,7 +25,7 @@ fn history_file_path() -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").ok()?;
     Some(
         PathBuf::from(local)
-            .join("Wispdrop")
+            .join("Plumewipe")
             .join("clean_history.json"),
     )
 }

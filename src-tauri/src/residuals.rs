@@ -506,7 +506,7 @@ pub fn clean_selected_residuals(
                 .take(32)
                 .collect();
             let dir = PathBuf::from(local)
-                .join("Wispdrop")
+                .join("Plumewipe")
                 .join("Backups")
                 .join(format!("{}_{}", safe_app, ts));
             std::fs::create_dir_all(&dir).ok().map(|_| dir)

@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="src/assets/logo.png" width="96" height="96" alt="Wispdrop Logo" />
-  <h1>净卸 · Wispdrop</h1>
+  <img src="src/assets/logo.png" width="96" height="96" alt="Plumewipe Logo" />
+  <h1>净卸 · Plumewipe</h1>
   <p><strong>轻量、极速、macOS 质感的 Windows 软件卸载与深度残留清理工具</strong></p>
   <p>
-    <a href="https://github.com/sunshineBoy-code/wispdrop/releases/latest">
-      <img src="https://img.shields.io/github/v/release/sunshineBoy-code/wispdrop?style=flat-square&color=2563EB" alt="Latest Release" />
+    <a href="https://github.com/sunshineBoy-code/plumewipe/releases/latest">
+      <img src="https://img.shields.io/github/v/release/sunshineBoy-code/plumewipe?style=flat-square&color=2563EB" alt="Latest Release" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License" />
@@ -52,10 +52,10 @@
 
 ## 下载安装
 
-前往 [Releases](https://github.com/sunshineBoy-code/wispdrop/releases/latest) 下载最新版本：
+前往 [Releases](https://github.com/sunshineBoy-code/plumewipe/releases/latest) 下载最新版本：
 
-- `Wispdrop_x.y.z_x64-setup.exe`：简体中文安装向导（推荐，仅 ~1.6 MB，支持自动更新）
-- `Wispdrop.exe`：单文件绿色便携版，免安装直接运行
+- `Plumewipe_x.y.z_x64-setup.exe`：简体中文安装向导（推荐，仅 ~1.6 MB，支持自动更新）
+- `Plumewipe.exe`：单文件绿色便携版，免安装直接运行
 - `SHA256SUMS.txt`：发布产物 SHA-256 完整性校验值
 
 ---

@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const REPO_OWNER: &str = "sunshineBoy-code";
-const REPO_NAME: &str = "wispdrop";
+const REPO_NAME: &str = "plumewipe";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgress {
@@ -66,7 +66,7 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
             "-w",
             "\n%{http_code}",
             "-H",
-            &format!("User-Agent: Wispdrop/{}", current),
+            &format!("User-Agent: Plumewipe/{}", current),
             "-H",
             "Accept: application/vnd.github+json",
             &api_url,
@@ -227,7 +227,7 @@ pub fn download_and_launch_update(
     let filename = if safe_name.ends_with(".exe") || safe_name.ends_with(".msi") {
         safe_name
     } else {
-        "Wispdrop-Update-Setup.exe".to_string()
+        "Plumewipe-Update-Setup.exe".to_string()
     };
 
     let dest: PathBuf = std::env::temp_dir().join(&filename);
@@ -339,7 +339,7 @@ pub fn download_and_launch_update(
         ));
     }
 
-    // Exit current instance shortly after installer launches so NSIS can cleanly overwrite Wispdrop.exe
+    // Exit current instance shortly after installer launches so NSIS can cleanly overwrite Plumewipe.exe
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(700));
         std::process::exit(0);

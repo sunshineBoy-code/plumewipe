@@ -1,8 +1,8 @@
 [package]
-name = "wispdrop"
-version = "1.1.0"
-description = "Wispdrop (净卸) - Fast, lightweight Windows Uninstaller & Residual Cleaner"
-authors = ["Wispdrop"]
+name = "plumewipe"
+version = "1.1.1"
+description = "Plumewipe (净卸) - Fast, lightweight Windows Uninstaller & Residual Cleaner"
+authors = ["Plumewipe"]
 edition = "2021"
 
 [build-dependencies]

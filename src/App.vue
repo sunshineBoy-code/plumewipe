@@ -81,10 +81,10 @@ function setThemeMode(mode: ThemeMode) {
 function toggleTheme() {
   setThemeMode(isDark.value ? "light" : "dark");
 }
-const autoCheckUpdate = ref(localStorage.getItem("wispdrop_auto_update") !== "false");
+const autoCheckUpdate = ref(localStorage.getItem("plumewipe_auto_update") !== "false");
 function toggleAutoCheckUpdate() {
   autoCheckUpdate.value = !autoCheckUpdate.value;
-  localStorage.setItem("wispdrop_auto_update", autoCheckUpdate.value ? "true" : "false");
+  localStorage.setItem("plumewipe_auto_update", autoCheckUpdate.value ? "true" : "false");
 }
 
 const apps = ref<InstalledApp[]>([]);
@@ -119,10 +119,10 @@ const checkingLocks = ref(false);
 const isForceMode = ref(false);
 
 // Recycle Bin option for residual file cleanup (default OFF, persisted in localStorage)
-const useRecycleBin = ref(localStorage.getItem("wispdrop_recycle_bin") === "true");
+const useRecycleBin = ref(localStorage.getItem("plumewipe_recycle_bin") === "true");
 function toggleRecycleBin() {
   useRecycleBin.value = !useRecycleBin.value;
-  localStorage.setItem("wispdrop_recycle_bin", useRecycleBin.value ? "true" : "false");
+  localStorage.setItem("plumewipe_recycle_bin", useRecycleBin.value ? "true" : "false");
 }
 
 // Anti-jump batched size updates from Phase 2 background scanner
@@ -243,7 +243,7 @@ async function handleDownloadUpdate() {
   try {
     await invoke<string>("download_and_launch_update", {
       downloadUrl: info.download_url,
-      assetName: info.asset_name || `Wispdrop_${info.latest_version}_x64-setup.exe`,
+      assetName: info.asset_name || `Plumewipe_${info.latest_version}_x64-setup.exe`,
     });
     showToast("新版本安装向导已启动，主程序即将退出以完成更新");
   } catch (e) {
@@ -442,7 +442,7 @@ async function executeBulkUninstall() {
     name: bulkAbortRequested.value
       ? `批量卸载汇总 (已执行 ${completedCount}/${targets.length} 款)`
       : `批量卸载汇总 (${completedCount} 款应用)`,
-    publisher: "Wispdrop 批量清理",
+    publisher: "Plumewipe 批量清理",
     version: "",
   };
   residuals.value = aggregatedResiduals;
@@ -1183,7 +1183,7 @@ onBeforeUnmount(() => {
           <img
             data-tauri-drag-region
             :src="logoUrl"
-            alt="Wispdrop"
+            alt="Plumewipe"
             class="w-7.5 h-7.5 rounded-[8px] shadow-xs shrink-0 pointer-events-none"
           />
           <div data-tauri-drag-region class="leading-tight">
@@ -1195,7 +1195,7 @@ onBeforeUnmount(() => {
               class="text-[10.5px] tracking-wide"
               :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
             >
-              Wispdrop
+              Plumewipe
             </div>
           </div>
         </div>
@@ -2936,7 +2936,7 @@ onBeforeUnmount(() => {
           :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
         >
           <div class="flex items-center gap-2.5">
-            <img :src="logoUrl" alt="Wispdrop" class="w-6 h-6 rounded-md" />
+            <img :src="logoUrl" alt="Plumewipe" class="w-6 h-6 rounded-md" />
             <span class="text-sm font-semibold">软件更新</span>
           </div>
           <button
@@ -2964,7 +2964,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="flex justify-end gap-2">
               <button
-                @click="handleOpenExternalUrl('https://github.com/sunshineBoy-code/wispdrop/releases')"
+                @click="handleOpenExternalUrl('https://github.com/sunshineBoy-code/plumewipe/releases')"
                 class="px-3.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer"
                 :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
               >
@@ -2984,7 +2984,7 @@ onBeforeUnmount(() => {
             <div>
               <div class="text-sm font-semibold">当前已是最新版本</div>
               <div class="text-xs mt-1 font-mono" :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">
-                净卸 · Wispdrop v{{ updateInfo.current_version }}
+                净卸 · Plumewipe v{{ updateInfo.current_version }}
               </div>
             </div>
             <div class="flex justify-center gap-2 pt-2">
