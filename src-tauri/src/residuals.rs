@@ -169,7 +169,7 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                                     let sub_path = sub.path();
                                     let Some(sub_os) = sub_path.file_name() else { continue };
                                     let sub_name = sub_os.to_string_lossy().to_string();
-                                    if let Some(conf) = match_name_confidence(&sub_name, &profile) {
+                                    if let Some(conf) = match_name_confidence(&sub_name, &profile, true) {
                                         let sub_str = trim_trailing_slashes(&sub_path.to_string_lossy());
                                         if is_safe_specific_directory(&sub_str) {
                                             let kind = if sub_path.is_dir() {
@@ -199,7 +199,7 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                     continue;
                 }
 
-                if let Some(conf) = match_name_confidence(&folder_name, &profile) {
+                if let Some(conf) = match_name_confidence(&folder_name, &profile, false) {
                     if path.is_dir() && !is_safe_specific_directory(&path_str) {
                         continue;
                     }
@@ -260,7 +260,7 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                 continue;
             }
 
-            if let Some(conf) = match_name_confidence(&stem, &profile) {
+            if let Some(conf) = match_name_confidence(&stem, &profile, false) {
                 let kind = if path.is_dir() {
                     ResidualKind::Directory
                 } else {
@@ -336,7 +336,7 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                         soft_key.open_subkey_with_flags(&key_name, KEY_READ | KEY_WOW64_64KEY)
                     {
                         for sub_name in pub_key.enum_keys().flatten() {
-                            if let Some(conf) = match_name_confidence(&sub_name, &profile) {
+                            if let Some(conf) = match_name_confidence(&sub_name, &profile, true) {
                                 push_item(
                                     ResidualKind::RegistryKey,
                                     format!(
@@ -359,7 +359,7 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
                 continue;
             }
 
-            if let Some(conf) = match_name_confidence(&key_name, &profile) {
+            if let Some(conf) = match_name_confidence(&key_name, &profile, false) {
                 push_item(
                     ResidualKind::RegistryKey,
                     format!(r"{}\{}\{}", hive_label, soft_subkey, key_name),
@@ -682,21 +682,34 @@ fn clear_readonly_recursive(path: &Path) {
     }
 }
 
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn is_valid_token_len(s: &str, under_publisher: bool) -> bool {
+    let count = s.chars().count();
+    if under_publisher || has_cjk(s) {
+        count >= 2
+    } else {
+        count >= 3
+    }
+}
+
 fn build_match_profile(app: &InstalledApp) -> MatchProfile {
     let mut exact_names: Vec<String> = Vec::new();
     let mut compact_names: Vec<String> = Vec::new();
 
     let cleaned_title = strip_version_and_arch(&app.name);
-    if cleaned_title.chars().count() >= 3 && !is_protected_shared_name(&cleaned_title) {
+    if is_valid_token_len(&cleaned_title, true) && !is_protected_shared_name(&cleaned_title) {
         exact_names.push(cleaned_title.clone());
         let c = compact_alnum(&cleaned_title);
-        if c.chars().count() >= 4 {
+        if c.chars().count() >= 4 || (has_cjk(&c) && c.chars().count() >= 2) {
             compact_names.push(c);
         }
     }
 
     let raw_lower = app.name.trim().to_ascii_lowercase();
-    if raw_lower.chars().count() >= 3
+    if is_valid_token_len(&raw_lower, true)
         && !exact_names.contains(&raw_lower)
         && !is_protected_shared_name(&raw_lower)
     {
@@ -709,7 +722,7 @@ fn build_match_profile(app: &InstalledApp) -> MatchProfile {
         let clean_loc = trim_trailing_slashes(&app.install_location);
         if let Some(leaf) = Path::new(&clean_loc).file_name().and_then(|n| n.to_str()) {
             let leaf_clean = strip_version_and_arch(leaf);
-            if leaf_clean.chars().count() >= 3
+            if is_valid_token_len(&leaf_clean, true)
                 && !is_protected_shared_name(&leaf_clean)
                 && !matches!(
                     leaf_clean.as_str(),
@@ -720,7 +733,9 @@ fn build_match_profile(app: &InstalledApp) -> MatchProfile {
                     exact_names.push(leaf_clean.clone());
                 }
                 let c = compact_alnum(&leaf_clean);
-                if c.chars().count() >= 4 && !compact_names.contains(&c) {
+                if (c.chars().count() >= 4 || (has_cjk(&c) && c.chars().count() >= 2))
+                    && !compact_names.contains(&c)
+                {
                     compact_names.push(c);
                 }
             }
@@ -740,21 +755,29 @@ fn build_match_profile(app: &InstalledApp) -> MatchProfile {
     }
 }
 
-fn match_name_confidence(candidate: &str, profile: &MatchProfile) -> Option<ResidualConfidence> {
+fn match_name_confidence(
+    candidate: &str,
+    profile: &MatchProfile,
+    under_publisher: bool,
+) -> Option<ResidualConfidence> {
     let cand_lower = candidate.trim().to_ascii_lowercase();
-    if cand_lower.chars().count() < 3 || is_protected_shared_name(&cand_lower) {
+    if !is_valid_token_len(&cand_lower, under_publisher) || is_protected_shared_name(&cand_lower) {
         return None;
     }
 
     let cand_stripped = strip_version_and_arch(&cand_lower);
     for exact in &profile.exact_names {
+        if !is_valid_token_len(exact, under_publisher) {
+            continue;
+        }
         if cand_lower == *exact || (!cand_stripped.is_empty() && cand_stripped == *exact) {
             return Some(ResidualConfidence::High);
         }
     }
 
     let cand_compact = compact_alnum(&cand_lower);
-    if cand_compact.chars().count() >= 4 {
+    let min_compact = if has_cjk(&cand_compact) { 2 } else { 4 };
+    if cand_compact.chars().count() >= min_compact {
         for comp in &profile.compact_names {
             if cand_compact == *comp {
                 return Some(ResidualConfidence::High);

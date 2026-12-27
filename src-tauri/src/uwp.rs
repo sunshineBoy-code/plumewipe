@@ -154,8 +154,21 @@ if ($null -eq $pkgs) { '[]' } else { @($pkgs) | ConvertTo-Json -Compress -Depth 
             if pkg_full.is_empty() || install_loc.is_empty() {
                 return None;
             }
+            let lower_raw = raw_name.to_ascii_lowercase();
+            // Filter out background share-host / headless system helper packages
+            if lower_raw.contains("sharehost")
+                || lower_raw.contains("shellextension")
+                || lower_raw.contains("runtimepackage")
+                || lower_raw.contains("vclibs")
+                || lower_raw.contains("xaml")
+            {
+                return None;
+            }
 
             let manifest_info = parse_appx_manifest(Path::new(&install_loc));
+            if !manifest_info.has_app_entry {
+                return None;
+            }
             let display_name = resolve_uwp_localized_name(
                 &pkg_full,
                 &raw_name,
@@ -222,6 +235,7 @@ struct ManifestMeta {
     display_name: Option<String>,
     publisher_display_name: Option<String>,
     logo_rel: Option<String>,
+    has_app_entry: bool,
 }
 
 fn parse_appx_manifest(install_dir: &Path) -> ManifestMeta {
@@ -231,8 +245,11 @@ fn parse_appx_manifest(install_dir: &Path) -> ManifestMeta {
             display_name: None,
             publisher_display_name: None,
             logo_rel: None,
+            has_app_entry: false,
         };
     };
+
+    let has_app_entry = xml.contains("<Application ") || xml.contains("<Application>");
 
     let extract_tag = |tag: &str| -> Option<String> {
         let open = format!("<{}>", tag);
@@ -251,6 +268,7 @@ fn parse_appx_manifest(install_dir: &Path) -> ManifestMeta {
         display_name: extract_tag("DisplayName"),
         publisher_display_name: extract_tag("PublisherDisplayName"),
         logo_rel: extract_tag("Logo"),
+        has_app_entry,
     }
 }
 
