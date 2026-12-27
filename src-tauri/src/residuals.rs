@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use winreg::enums::*;
 use winreg::{RegKey, HKEY};
 
+use crate::force_remove;
 use crate::models::{
     CleanReport, CleanTarget, InstalledApp, ResidualConfidence, ResidualItem, ResidualKind,
 };
@@ -429,10 +430,15 @@ pub fn scan_app_residuals(app: &InstalledApp) -> Vec<ResidualItem> {
     items
 }
 
-pub fn clean_selected_residuals(app_name: &str, targets: &[CleanTarget]) -> CleanReport {
+pub fn clean_selected_residuals(
+    app_name: &str,
+    targets: &[CleanTarget],
+    schedule_reboot_on_lock: bool,
+) -> CleanReport {
     let protected_roots = build_protected_roots();
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
+    let mut scheduled_reboot_paths: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
     // Prepare backup directory in %LOCALAPPDATA%\PureUninstaller\Backups\<timestamp>
@@ -484,7 +490,13 @@ pub fn clean_selected_residuals(app_name: &str, targets: &[CleanTarget]) -> Clea
                         deleted_count += 1;
                         freed_bytes = freed_bytes.saturating_add(sz);
                     }
-                    Err(e) => errors.push(format!("删除目录失败 {} ({})", clean_path, e)),
+                    Err(e) => {
+                        if schedule_reboot_on_lock && force_remove::schedule_delete_on_reboot(p) {
+                            scheduled_reboot_paths.push(clean_path);
+                        } else {
+                            errors.push(format!("删除目录失败 {} ({})", clean_path, e));
+                        }
+                    }
                 }
             }
             ResidualKind::File => {
@@ -506,7 +518,13 @@ pub fn clean_selected_residuals(app_name: &str, targets: &[CleanTarget]) -> Clea
                         deleted_count += 1;
                         freed_bytes = freed_bytes.saturating_add(sz);
                     }
-                    Err(e) => errors.push(format!("删除文件失败 {} ({})", clean_path, e)),
+                    Err(e) => {
+                        if schedule_reboot_on_lock && force_remove::schedule_delete_on_reboot(p) {
+                            scheduled_reboot_paths.push(clean_path);
+                        } else {
+                            errors.push(format!("删除文件失败 {} ({})", clean_path, e));
+                        }
+                    }
                 }
             }
             ResidualKind::RegistryKey => {
@@ -543,6 +561,7 @@ pub fn clean_selected_residuals(app_name: &str, targets: &[CleanTarget]) -> Clea
         deleted_count,
         freed_bytes,
         backup_dir: backup_dir_path.map(|p| p.to_string_lossy().to_string()),
+        scheduled_reboot_paths,
         errors,
     }
 }

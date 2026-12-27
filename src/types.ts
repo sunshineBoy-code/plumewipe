@@ -18,6 +18,31 @@ export interface InstalledApp {
   is_msi: boolean;
 }
 
+export interface UwpApp {
+  id: string;
+  name: string;
+  package_full_name: string;
+  package_family_name: string;
+  publisher: string;
+  version: string;
+  install_location: string;
+  icon_data_url: string | null;
+  size_bytes: number;
+  architecture: string;
+}
+
+export interface AppSizeUpdate {
+  id: string;
+  size_bytes: number;
+}
+
+export interface LockingProcess {
+  pid: number;
+  app_name: string;
+  service_name: string;
+  app_type: string;
+}
+
 export type ResidualKind = "Directory" | "File" | "RegistryKey" | "RegistryValue";
 export type ResidualConfidence = "High" | "Medium";
 
@@ -48,12 +73,13 @@ export interface CleanReport {
   deleted_count: number;
   freed_bytes: number;
   backup_dir: string | null;
+  scheduled_reboot_paths: string[];
   errors: string[];
 }
 
 export type SortField = "name" | "size_bytes" | "install_date" | "publisher";
 export type SortOrder = "asc" | "desc";
-export type ArchFilter = "all" | "large" | "x64" | "x86" | "user";
+export type ArchFilter = "all" | "large" | "x64" | "x86" | "user" | "uwp";
 
 export interface UpdateInfo {
   current_version: string;

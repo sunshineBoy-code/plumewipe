@@ -1,22 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod force_remove;
 mod icon;
 mod models;
 mod residuals;
 mod scanner;
 mod uninstaller;
 mod updater;
+mod uwp;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use models::{
-    CleanReport, CleanTarget, InstalledApp, ResidualItem, UninstallMonitorResult,
+    AppSizeUpdate, CleanReport, CleanTarget, InstalledApp, LockingProcess, ResidualItem,
+    UninstallMonitorResult, UwpApp,
 };
-use tauri::State;
+use rayon::prelude::*;
+use tauri::{AppHandle, Emitter, State};
 
 struct AppState {
     skip_uninstall_wait: Arc<AtomicBool>,
+    scan_generation: Arc<AtomicU64>,
 }
 
 #[tauri::command]
@@ -30,10 +35,49 @@ fn elevate_and_restart() -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_installed_apps() -> Result<Vec<InstalledApp>, String> {
-    tauri::async_runtime::spawn_blocking(scanner::scan_installed_apps)
+async fn get_installed_apps(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledApp>, String> {
+    let gen = state.scan_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen_counter = state.scan_generation.clone();
+
+    let apps = tauri::async_runtime::spawn_blocking(scanner::scan_installed_apps_fast)
         .await
-        .map_err(|e| format!("扫描线程异常: {}", e))
+        .map_err(|e| format!("扫描线程异常: {}", e))?;
+
+    // Phase 2: asynchronously compute accurate disk sizes in background and stream updates to UI
+    let targets: Vec<(String, String, u64)> = apps
+        .iter()
+        .filter(|a| !a.install_location.is_empty())
+        .map(|a| (a.id.clone(), a.install_location.clone(), a.size_bytes))
+        .collect();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        targets.into_par_iter().for_each(|(id, loc, initial_size)| {
+            if gen_counter.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            let real_size = scanner::compute_real_app_size(&loc, initial_size);
+            if gen_counter.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            if real_size != initial_size && real_size > 0 {
+                let _ = app_handle.emit(
+                    "app-size-updated",
+                    AppSizeUpdate {
+                        id,
+                        size_bytes: real_size,
+                    },
+                );
+            }
+        });
+        if gen_counter.load(Ordering::Relaxed) == gen {
+            let _ = app_handle.emit("app-sizes-done", gen);
+        }
+    });
+
+    Ok(apps)
 }
 
 #[tauri::command]
@@ -72,15 +116,43 @@ async fn scan_residuals(app: InstalledApp) -> Result<Vec<ResidualItem>, String> 
 }
 
 #[tauri::command]
+async fn find_locking_processes(paths: Vec<String>) -> Result<Vec<LockingProcess>, String> {
+    tauri::async_runtime::spawn_blocking(move || force_remove::find_locking_processes(&paths))
+        .await
+        .map_err(|e| format!("占用进程检测异常: {}", e))
+}
+
+#[tauri::command]
+fn terminate_locking_process(pid: u32) -> Result<(), String> {
+    force_remove::terminate_locking_process(pid)
+}
+
+#[tauri::command]
 async fn clean_residuals(
     app_name: String,
     targets: Vec<CleanTarget>,
+    schedule_reboot_on_lock: Option<bool>,
 ) -> Result<CleanReport, String> {
+    let allow_reboot_del = schedule_reboot_on_lock.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
-        residuals::clean_selected_residuals(&app_name, &targets)
+        residuals::clean_selected_residuals(&app_name, &targets, allow_reboot_del)
     })
     .await
     .map_err(|e| format!("清理任务异常: {}", e))
+}
+
+#[tauri::command]
+async fn get_uwp_apps() -> Result<Vec<UwpApp>, String> {
+    tauri::async_runtime::spawn_blocking(uwp::scan_uwp_apps)
+        .await
+        .map_err(|e| format!("扫描商店应用异常: {}", e))?
+}
+
+#[tauri::command]
+async fn uninstall_uwp_app(package_full_name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || uwp::uninstall_uwp_app(&package_full_name))
+        .await
+        .map_err(|e| format!("卸载商店应用异常: {}", e))?
 }
 
 #[tauri::command]
@@ -116,6 +188,7 @@ fn main() {
     tauri::Builder::default()
         .manage(AppState {
             skip_uninstall_wait: Arc::new(AtomicBool::new(false)),
+            scan_generation: Arc::new(AtomicU64::new(0)),
         })
         .invoke_handler(tauri::generate_handler![
             check_is_elevated,
@@ -126,14 +199,18 @@ fn main() {
             start_standard_uninstall,
             skip_uninstall_wait,
             scan_residuals,
+            find_locking_processes,
+            terminate_locking_process,
             clean_residuals,
+            get_uwp_apps,
+            uninstall_uwp_app,
             get_app_version,
             check_for_updates,
             download_and_launch_update,
             open_external_url,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Pure Uninstaller");
+        .expect("error while running Wispdrop");
 }
 
 #[cfg(test)]
@@ -143,7 +220,6 @@ mod tests {
 
     #[test]
     fn test_real_machine_scan_and_safety_guards() {
-        // 1. Verify safety guards reject critical system/shared directories
         assert!(!scanner::is_safe_specific_directory(r"C:\"));
         assert!(!scanner::is_safe_specific_directory(r"C:\Windows"));
         assert!(!scanner::is_safe_specific_directory(r"C:\Windows\System32"));
@@ -152,7 +228,6 @@ mod tests {
         assert!(!scanner::is_safe_specific_directory(r"C:\ProgramData"));
         assert!(scanner::is_safe_specific_directory(r"C:\Program Files\7-Zip"));
 
-        // 2. Verify MSI /I -> /X conversion
         let converted = uninstaller::normalize_uninstall_command(
             "MsiExec.exe /I{23170F69-40C1-2702-2409-000001000000}",
             true,
@@ -162,29 +237,17 @@ mod tests {
             "MsiExec.exe /X{23170F69-40C1-2702-2409-000001000000}"
         );
 
-        // 3. Benchmark real machine installed apps scan
         let t0 = Instant::now();
-        let apps = scanner::scan_installed_apps();
+        let apps = scanner::scan_installed_apps_fast();
         let elapsed = t0.elapsed();
-        let with_icons = apps.iter().filter(|a| a.icon_data_url.is_some()).count();
-        let with_size = apps.iter().filter(|a| a.size_bytes > 0).count();
-
         println!(
-            "Scanned {} installed apps in {:?} (icons: {}, sizes: {})",
+            "Phase 1 fast scan: {} apps in {:?}",
             apps.len(),
-            elapsed,
-            with_icons,
-            with_size
+            elapsed
         );
-        assert!(!apps.is_empty(), "Expected at least 1 installed app on host");
+        assert!(!apps.is_empty());
 
-        // 4. Test non-destructive residual scan on first app
-        let sample = &apps[0];
-        let res = residuals::scan_app_residuals(sample);
-        println!(
-            "Sample residual scan for '{}' found {} items",
-            sample.name,
-            res.len()
-        );
+        let uwp_list = uwp::scan_uwp_apps().unwrap_or_default();
+        println!("Scanned {} UWP Store apps", uwp_list.len());
     }
 }

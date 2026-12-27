@@ -66,5 +66,34 @@ pub struct CleanReport {
     pub deleted_count: usize,
     pub freed_bytes: u64,
     pub backup_dir: Option<String>,
+    pub scheduled_reboot_paths: Vec<String>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSizeUpdate {
+    pub id: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockingProcess {
+    pub pid: u32,
+    pub app_name: String,
+    pub service_name: String,
+    pub app_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UwpApp {
+    pub id: String,
+    pub name: String,
+    pub package_full_name: String,
+    pub package_family_name: String,
+    pub publisher: String,
+    pub version: String,
+    pub install_location: String,
+    pub icon_data_url: Option<String>,
+    pub size_bytes: u64,
+    pub architecture: String,
 }

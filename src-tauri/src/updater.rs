@@ -226,6 +226,12 @@ pub fn download_and_launch_update(download_url: &str, asset_name: &str) -> Resul
         return Err(format!("安装包已下载至 {}，但自动启动失败，请手动双击运行", dest_str));
     }
 
+    // Exit current instance shortly after installer launches so NSIS can cleanly overwrite Wispdrop.exe
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::process::exit(0);
+    });
+
     Ok(dest_str)
 }
 

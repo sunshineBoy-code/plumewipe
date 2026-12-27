@@ -30,7 +30,8 @@ struct RawAppEntry {
     is_msi: bool,
 }
 
-pub fn scan_installed_apps() -> Vec<InstalledApp> {
+/// Phase 1 fast scan: reads 32/64-bit registry views + extracts icons without blocking on deep disk walks.
+pub fn scan_installed_apps_fast() -> Vec<InstalledApp> {
     let views: [(&str, HKEY, u32, &str, &str); 4] = [
         ("HKLM", HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "x64", "Machine"),
         ("HKLM", HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY, "x86", "Machine"),
@@ -155,14 +156,6 @@ pub fn scan_installed_apps() -> Vec<InstalledApp> {
     let mut apps: Vec<InstalledApp> = raw_entries
         .into_par_iter()
         .map(|entry| {
-            let size_bytes = if entry.estimated_size_bytes > 0 {
-                entry.estimated_size_bytes
-            } else if !entry.install_location.is_empty() {
-                fast_directory_size(Path::new(&entry.install_location), 12_000)
-            } else {
-                0
-            };
-
             let icon_data_url = extract_app_icon_data_url(
                 &entry.display_icon,
                 &entry.install_location,
@@ -180,7 +173,7 @@ pub fn scan_installed_apps() -> Vec<InstalledApp> {
                 quiet_uninstall_string: entry.quiet_uninstall_string,
                 display_icon: entry.display_icon,
                 icon_data_url,
-                size_bytes,
+                size_bytes: entry.estimated_size_bytes,
                 arch: entry.arch,
                 scope: entry.scope,
                 registry_hive: entry.registry_hive,
@@ -193,6 +186,15 @@ pub fn scan_installed_apps() -> Vec<InstalledApp> {
 
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     apps
+}
+
+/// Phase 2 background size resolver: computes accurate real disk size (up to 200,000 files).
+pub fn compute_real_app_size(install_location: &str, estimated_size_bytes: u64) -> u64 {
+    if install_location.is_empty() {
+        return estimated_size_bytes;
+    }
+    let dir_size = fast_directory_size(Path::new(install_location), 200_000);
+    dir_size.max(estimated_size_bytes)
 }
 
 fn clean_reg_str(raw: &str) -> String {
