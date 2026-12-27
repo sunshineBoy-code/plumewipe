@@ -48,6 +48,7 @@
 
 - `Wispdrop_x.y.z_x64-setup.exe`：简体中文安装向导（推荐，仅 ~1.6 MB，支持自动更新）
 - `Wispdrop.exe`：单文件绿色便携版，免安装直接运行
+- `SHA256SUMS.txt`：发布产物 SHA-256 完整性校验值
 
 ---
 

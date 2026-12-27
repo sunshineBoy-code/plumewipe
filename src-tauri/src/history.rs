@@ -88,27 +88,56 @@ pub fn clear_clean_history() -> Result<(), String> {
     Ok(())
 }
 
-fn format_local_timestamp(unix_secs: u64) -> String {
-    // UTC+8 approximation for readable local timestamp
-    let local_secs = unix_secs + 8 * 3600;
-    let days = (local_secs / 86400) as i64;
-    let rem = local_secs % 86400;
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let (y, m, d) = civil_from_days(days);
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hh, mm)
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
 }
 
-fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
-    let z = z_in + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d)
+#[repr(C)]
+#[derive(Default)]
+struct SystemTimeWin {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn FileTimeToLocalFileTime(lp_file_time: *const FileTime, lp_local_file_time: *mut FileTime) -> i32;
+    fn FileTimeToSystemTime(lp_file_time: *const FileTime, lp_system_time: *mut SystemTimeWin) -> i32;
+}
+
+/// Converts Unix epoch seconds into accurate Windows local time `(year, month, day, hour, minute)`
+pub fn unix_secs_to_local_parts(unix_secs: u64) -> Option<(u16, u16, u16, u16, u16)> {
+    // Windows FILETIME epoch starts 1601-01-01 (11644473600 seconds before 1970-01-01), in 100ns ticks
+    let ticks = unix_secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let utc_ft = FileTime {
+        dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
+        dw_high_date_time: (ticks >> 32) as u32,
+    };
+    let mut local_ft = FileTime::default();
+    let mut st = SystemTimeWin::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&utc_ft, &mut local_ft) == 0 {
+            return None;
+        }
+        if FileTimeToSystemTime(&local_ft, &mut st) == 0 {
+            return None;
+        }
+    }
+    Some((st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute))
+}
+
+fn format_local_timestamp(unix_secs: u64) -> String {
+    if let Some((y, m, d, hh, mm)) = unix_secs_to_local_parts(unix_secs) {
+        return format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hh, mm);
+    }
+    String::new()
 }

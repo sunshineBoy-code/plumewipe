@@ -280,7 +280,45 @@ fn open_external_url(url: String) -> Result<(), String> {
     updater::open_external_url(&url)
 }
 
+fn acquire_single_instance_or_focus() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    let mutex_name = to_wide("Local\\Wispdrop_SingleInstance_Mutex");
+    unsafe {
+        let handle = CreateMutexW(null(), 1, mutex_name.as_ptr());
+        if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let title = to_wide("净卸 · Wispdrop");
+            let hwnd = FindWindowW(null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return false;
+        }
+        // Intentionally leak mutex handle for the lifetime of the process
+        let _ = handle;
+    }
+    true
+}
+
 fn main() {
+    if !acquire_single_instance_or_focus() {
+        return;
+    }
+
     tauri::Builder::default()
         .manage(AppState {
             skip_uninstall_wait: Arc::new(AtomicBool::new(false)),

@@ -148,6 +148,7 @@ let unlistenDownloadProgress: UnlistenFn | null = null;
 // Bulk multi-select uninstall state
 const bulkMode = ref(false);
 const bulkSelectedIds = ref<Set<string>>(new Set());
+const bulkUwpIds = ref<Set<string>>(new Set());
 const bulkAbortRequested = ref(false);
 const bulkProgress = ref<{ active: boolean; currentIndex: number; total: number; currentName: string }>({
   active: false,
@@ -323,6 +324,7 @@ function toggleBulkMode() {
   bulkMode.value = !bulkMode.value;
   if (!bulkMode.value) {
     bulkSelectedIds.value = new Set();
+    bulkUwpIds.value = new Set();
   }
 }
 
@@ -333,12 +335,55 @@ function toggleBulkItem(id: string) {
   bulkSelectedIds.value = next;
 }
 
+function toggleBulkUwpItem(id: string) {
+  const next = new Set(bulkUwpIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  bulkUwpIds.value = next;
+}
+
 const bulkSelectedApps = computed(() =>
   apps.value.filter((a) => bulkSelectedIds.value.has(a.id))
 );
 const bulkSelectedBytes = computed(() =>
   bulkSelectedApps.value.reduce((acc, a) => acc + a.size_bytes, 0)
 );
+const bulkSelectedUwpApps = computed(() =>
+  uwpApps.value.filter((u) => bulkUwpIds.value.has(u.id))
+);
+
+async function executeBulkUwpUninstall() {
+  const targets = [...bulkSelectedUwpApps.value];
+  if (targets.length === 0) return;
+
+  bulkAbortRequested.value = false;
+  bulkProgress.value = {
+    active: true,
+    currentIndex: 0,
+    total: targets.length,
+    currentName: targets[0].name,
+  };
+
+  let successCount = 0;
+  for (let i = 0; i < targets.length; i++) {
+    if (bulkAbortRequested.value) break;
+    const uwp = targets[i];
+    bulkProgress.value.currentIndex = i + 1;
+    bulkProgress.value.currentName = uwp.name;
+    try {
+      await invoke("uninstall_uwp_app", { packageFullName: uwp.package_full_name });
+      successCount++;
+    } catch {
+      // continue remaining UWP packages
+    }
+  }
+
+  bulkProgress.value.active = false;
+  bulkMode.value = false;
+  bulkUwpIds.value = new Set();
+  showToast(`已成功卸载 ${successCount} / ${targets.length} 款商店应用`);
+  await loadUwpApps();
+}
 
 async function executeBulkUninstall() {
   const targets = [...bulkSelectedApps.value];
@@ -1386,7 +1431,6 @@ onBeforeUnmount(() => {
         <!-- Toolbar Utilities + Window Buttons -->
         <div class="flex items-center gap-1">
           <button
-            v-if="archFilter !== 'uwp'"
             @click="toggleBulkMode"
             class="px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
             :class="
@@ -1536,7 +1580,7 @@ onBeforeUnmount(() => {
       <!-- UWP / Windows Store Apps View -->
       <div v-if="archFilter === 'uwp'" class="flex-1 flex min-h-0">
         <section
-          class="flex-1 overflow-y-auto px-3 py-2.5 transition-colors"
+          class="flex-1 overflow-y-auto px-3 py-2.5 transition-colors relative"
           :class="isDark ? 'bg-[#1C1C20]' : 'bg-white'"
         >
           <div
@@ -1560,11 +1604,11 @@ onBeforeUnmount(() => {
               v-for="uwp in filteredUwpApps"
               :key="uwp.id"
               :data-app-row="uwp.id"
-              @click="selectedUwpId = uwp.id"
-              @dblclick="uwpConfirmApp = uwp"
+              @click="bulkMode ? toggleBulkUwpItem(uwp.id) : (selectedUwpId = uwp.id)"
+              @dblclick="!bulkMode && (uwpConfirmApp = uwp)"
               class="group flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl transition-all cursor-pointer"
               :class="
-                selectedUwpId === uwp.id
+                (bulkMode ? bulkUwpIds.has(uwp.id) : selectedUwpId === uwp.id)
                   ? isDark
                     ? 'bg-blue-500/20 ring-1 ring-blue-400/35'
                     : 'bg-blue-50/95 ring-1 ring-blue-500/25'
@@ -1574,6 +1618,13 @@ onBeforeUnmount(() => {
               "
             >
               <div class="flex items-center gap-3 min-w-0 flex-1">
+                <input
+                  v-if="bulkMode"
+                  type="checkbox"
+                  :checked="bulkUwpIds.has(uwp.id)"
+                  @click.stop="toggleBulkUwpItem(uwp.id)"
+                  class="rounded accent-blue-600 shrink-0"
+                />
                 <div
                   class="w-10 h-10 rounded-[11px] flex items-center justify-center shrink-0 border overflow-hidden"
                   :class="
@@ -1622,6 +1673,36 @@ onBeforeUnmount(() => {
               >
                 {{ formatBytes(uwp.size_bytes) }}
               </span>
+            </div>
+          </div>
+
+          <!-- Floating Bulk UWP Uninstall Action Bar -->
+          <div
+            v-if="bulkMode && bulkSelectedUwpApps.length > 0"
+            class="sticky bottom-3 mt-3 mx-1 px-4 py-2.5 rounded-2xl border shadow-xl backdrop-blur-xl flex items-center justify-between gap-3"
+            :class="
+              isDark
+                ? 'bg-zinc-900/95 border-zinc-700 text-zinc-100'
+                : 'bg-white/95 border-zinc-200 text-zinc-900'
+            "
+          >
+            <div class="text-xs">
+              已选 <strong class="text-blue-500">{{ bulkSelectedUwpApps.length }}</strong> 款商店应用
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                @click="bulkUwpIds = new Set()"
+                class="px-2.5 py-1 rounded-lg text-xs opacity-70 hover:opacity-100 cursor-pointer"
+              >
+                清空
+              </button>
+              <button
+                @click="executeBulkUwpUninstall"
+                class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+                <span>批量卸载商店应用</span>
+              </button>
             </div>
           </div>
         </section>
