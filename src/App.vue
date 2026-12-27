@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import logoUrl from "./assets/logo.png";
 import {
@@ -22,28 +23,34 @@ import {
   Loader2,
   Minus,
   Moon,
+  OctagonX,
   Package,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
+  ShoppingBag,
   Sparkles,
   Square,
   Sun,
   Trash2,
   User,
   X,
+  Zap,
 } from "lucide-vue-next";
 import type {
+  AppSizeUpdate,
   ArchFilter,
   CleanReport,
   CleanTarget,
   InstalledApp,
+  LockingProcess,
   ResidualItem,
   SortField,
   SortOrder,
   UninstallMonitorResult,
   UpdateInfo,
+  UwpApp,
 } from "./types";
 
 const appWindow = getCurrentWindow();
@@ -56,7 +63,14 @@ function toggleTheme() {
 }
 
 const apps = ref<InstalledApp[]>([]);
+const uwpApps = ref<UwpApp[]>([]);
+const uwpLoading = ref(false);
+const selectedUwpId = ref<string | null>(null);
+const uwpConfirmApp = ref<UwpApp | null>(null);
+const uwpUninstalling = ref(false);
+
 const loading = ref(true);
+const sizingInProgress = ref(false);
 const scanDurationMs = ref(0);
 const isElevated = ref(false);
 const errorBanner = ref<string | null>(null);
@@ -73,6 +87,14 @@ const searchInputRef = ref<HTMLInputElement | null>(null);
 const previewResiduals = ref<ResidualItem[]>([]);
 const previewLoading = ref(false);
 let previewReqToken = 0;
+
+// Locking processes detected via Win32 Restart Manager
+const lockingProcesses = ref<LockingProcess[]>([]);
+const checkingLocks = ref(false);
+const isForceMode = ref(false);
+
+let unlistenSizeUpdated: UnlistenFn | null = null;
+let unlistenSizesDone: UnlistenFn | null = null;
 
 // Context Menu state
 const ctxMenu = ref<{
@@ -188,8 +210,32 @@ const categoryCounts = computed(() => {
     if (a.arch === "x86") x86++;
     if (a.scope === "User") user++;
   }
-  return { all, large, x64, x86, user };
+  return { all, large, x64, x86, user, uwp: uwpApps.value.length };
 });
+
+const filteredUwpApps = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  const list = uwpApps.value.filter((u) => {
+    if (!q) return true;
+    return (
+      u.name.toLowerCase().includes(q) ||
+      u.publisher.toLowerCase().includes(q) ||
+      u.package_full_name.toLowerCase().includes(q)
+    );
+  });
+  const dir = sortOrder.value === "asc" ? 1 : -1;
+  return [...list].sort((a, b) => {
+    if (sortField.value === "size_bytes") return (a.size_bytes - b.size_bytes) * dir;
+    return a.name.localeCompare(b.name, "zh-CN") * dir;
+  });
+});
+
+const selectedUwpApp = computed(
+  () =>
+    filteredUwpApps.value.find((u) => u.id === selectedUwpId.value) ??
+    uwpApps.value.find((u) => u.id === selectedUwpId.value) ??
+    null
+);
 
 const filteredApps = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -320,6 +366,7 @@ function setSort(field: SortField) {
 
 async function loadApps() {
   loading.value = true;
+  sizingInProgress.value = true;
   errorBanner.value = null;
   const t0 = performance.now();
   try {
@@ -328,15 +375,51 @@ async function loadApps() {
     apps.value = result;
     scanDurationMs.value = Math.round(performance.now() - t0);
     if (!selectedAppId.value || !result.some((a) => a.id === selectedAppId.value)) {
-      // Auto-select the first item in current sorted view
       const first = filteredApps.value[0] ?? result[0];
       selectedAppId.value = first ? first.id : null;
     }
   } catch (e) {
     errorBanner.value = String(e);
+    sizingInProgress.value = false;
   } finally {
     loading.value = false;
   }
+}
+
+async function loadUwpApps() {
+  uwpLoading.value = true;
+  try {
+    const res = await invoke<UwpApp[]>("get_uwp_apps");
+    uwpApps.value = res;
+    if (!selectedUwpId.value || !res.some((u) => u.id === selectedUwpId.value)) {
+      selectedUwpId.value = res[0]?.id ?? null;
+    }
+  } catch (e) {
+    showToast(String(e));
+  } finally {
+    uwpLoading.value = false;
+  }
+}
+
+async function executeUninstallUwp() {
+  const target = uwpConfirmApp.value;
+  if (!target) return;
+  uwpUninstalling.value = true;
+  try {
+    await invoke("uninstall_uwp_app", { packageFullName: target.package_full_name });
+    showToast(`已成功卸载商店应用：${target.name}`);
+    uwpConfirmApp.value = null;
+    await loadUwpApps();
+  } catch (e) {
+    showToast(String(e));
+  } finally {
+    uwpUninstalling.value = false;
+  }
+}
+
+async function refreshCurrentView() {
+  await loadApps();
+  loadUwpApps();
 }
 
 async function handleElevate() {
@@ -399,11 +482,23 @@ function openUninstallConfirm(app: InstalledApp) {
   closeContextMenu();
   selectedAppId.value = app.id;
   activeApp.value = app;
+  isForceMode.value = false;
   residuals.value = [];
+  lockingProcesses.value = [];
   selectedResidualIds.value = new Set();
   cleanReport.value = null;
   monitorInfo.value = "";
   modalStage.value = "confirm";
+}
+
+async function openForceRemove(app: InstalledApp) {
+  closeContextMenu();
+  selectedAppId.value = app.id;
+  activeApp.value = app;
+  isForceMode.value = true;
+  cleanReport.value = null;
+  monitorInfo.value = "强制卸载模式：跳过自带卸载程序，直接检测文件占用进程并彻底清除所有文件与注册表项";
+  await runResidualScanOnly(app);
 }
 
 async function executeUninstallAndScan() {
@@ -434,13 +529,57 @@ async function openResidualScanDirect(app: InstalledApp) {
   closeContextMenu();
   selectedAppId.value = app.id;
   activeApp.value = app;
+  isForceMode.value = false;
   cleanReport.value = null;
   monitorInfo.value = "深度关联与残留扫描结果";
   await runResidualScanOnly(app);
 }
 
+async function refreshLockingProcesses(items: ResidualItem[]) {
+  const fsPaths = items
+    .filter((i) => i.kind === "Directory" || i.kind === "File")
+    .map((i) => i.path);
+  if (fsPaths.length === 0) {
+    lockingProcesses.value = [];
+    return;
+  }
+  checkingLocks.value = true;
+  try {
+    lockingProcesses.value = await invoke<LockingProcess[]>("find_locking_processes", {
+      paths: fsPaths,
+    });
+  } catch {
+    lockingProcesses.value = [];
+  } finally {
+    checkingLocks.value = false;
+  }
+}
+
+async function handleKillLockingProcess(pid: number) {
+  try {
+    await invoke("terminate_locking_process", { pid });
+    showToast(`已结束占用进程 (PID ${pid})`);
+    await refreshLockingProcesses(residuals.value);
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+async function handleKillAllLockingProcesses() {
+  for (const proc of [...lockingProcesses.value]) {
+    try {
+      await invoke("terminate_locking_process", { pid: proc.pid });
+    } catch {
+      // continue killing remaining
+    }
+  }
+  showToast("已尝试结束所有占用进程");
+  await refreshLockingProcesses(residuals.value);
+}
+
 async function runResidualScanOnly(app: InstalledApp) {
   modalStage.value = "scanning";
+  lockingProcesses.value = [];
   try {
     const found = await invoke<ResidualItem[]>("scan_residuals", { app });
     residuals.value = found;
@@ -452,6 +591,8 @@ async function runResidualScanOnly(app: InstalledApp) {
     }
     selectedResidualIds.value = preselected;
     modalStage.value = "results";
+    // Detect locking processes via Win32 Restart Manager
+    refreshLockingProcesses(found);
     loadApps();
   } catch (e) {
     modalStage.value = "closed";
@@ -493,6 +634,7 @@ async function executeCleanResiduals() {
     const report = await invoke<CleanReport>("clean_residuals", {
       appName: app.name,
       targets,
+      scheduleRebootOnLock: true,
     });
     cleanReport.value = report;
     modalStage.value = "report";
@@ -524,19 +666,32 @@ function handleGlobalKeydown(e: KeyboardEvent) {
 }
 
 onMounted(async () => {
+  unlistenSizeUpdated = await listen<AppSizeUpdate>("app-size-updated", (event) => {
+    const { id, size_bytes } = event.payload;
+    const target = apps.value.find((a) => a.id === id);
+    if (target) {
+      target.size_bytes = size_bytes;
+    }
+  });
+  unlistenSizesDone = await listen("app-sizes-done", () => {
+    sizingInProgress.value = false;
+  });
+
   loadApps();
+  loadUwpApps();
   try {
     appVersion.value = await invoke<string>("get_app_version");
   } catch {
     // ignore
   }
-  // Silent background update check
   checkForUpdates(true);
   window.addEventListener("click", closeContextMenu);
   window.addEventListener("keydown", handleGlobalKeydown);
 });
 
 onBeforeUnmount(() => {
+  if (unlistenSizeUpdated) unlistenSizeUpdated();
+  if (unlistenSizesDone) unlistenSizesDone();
   window.removeEventListener("click", closeContextMenu);
   window.removeEventListener("keydown", handleGlobalKeydown);
 });
@@ -602,6 +757,7 @@ onBeforeUnmount(() => {
               { key: 'x64', label: '64 位架构', count: categoryCounts.x64, icon: Cpu },
               { key: 'x86', label: '32 位架构', count: categoryCounts.x86, icon: Layers },
               { key: 'user', label: '当前用户', count: categoryCounts.user, icon: User },
+              { key: 'uwp', label: '商店应用', count: categoryCounts.uwp, icon: ShoppingBag },
             ] as const"
             :key="nav.key"
             @click="archFilter = nav.key"
@@ -663,7 +819,14 @@ onBeforeUnmount(() => {
           <div class="flex items-center justify-between text-xs mb-1">
             <span :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">已安装总占用</span>
             <span
-              v-if="scanDurationMs > 0"
+              v-if="sizingInProgress"
+              class="text-[10.5px] text-blue-500 flex items-center gap-1"
+            >
+              <Loader2 class="w-2.5 h-2.5 animate-spin" />
+              <span>核算中</span>
+            </span>
+            <span
+              v-else-if="scanDurationMs > 0"
               class="text-[10.5px]"
               :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
             >
@@ -809,8 +972,8 @@ onBeforeUnmount(() => {
         <!-- Toolbar Utilities + Window Buttons -->
         <div class="flex items-center gap-1.5">
           <button
-            @click="loadApps"
-            :disabled="loading"
+            @click="refreshCurrentView"
+            :disabled="loading || uwpLoading"
             class="p-1.5 rounded-lg transition cursor-pointer"
             :class="
               isDark
@@ -819,7 +982,7 @@ onBeforeUnmount(() => {
             "
             title="刷新列表 (F5)"
           >
-            <RefreshCw class="w-4 h-4" :class="{ 'animate-spin text-blue-500': loading }" />
+            <RefreshCw class="w-4 h-4" :class="{ 'animate-spin text-blue-500': loading || uwpLoading }" />
           </button>
 
           <button
@@ -876,7 +1039,222 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- ==================== SPLIT CONTENT: APP LIST + INSPECTOR ==================== -->
-      <div class="flex-1 flex min-h-0">
+      <!-- UWP / Windows Store Apps View -->
+      <div v-if="archFilter === 'uwp'" class="flex-1 flex min-h-0">
+        <section
+          class="flex-1 overflow-y-auto px-3 py-2.5 transition-colors"
+          :class="isDark ? 'bg-[#1C1C20]' : 'bg-white'"
+        >
+          <div
+            v-if="uwpLoading && uwpApps.length === 0"
+            class="h-full flex flex-col items-center justify-center gap-3 opacity-70"
+          >
+            <Loader2 class="w-7 h-7 text-blue-500 animate-spin" />
+            <span class="text-xs">正在扫描 Windows Store / UWP 应用...</span>
+          </div>
+
+          <div
+            v-else-if="filteredUwpApps.length === 0"
+            class="h-full flex flex-col items-center justify-center gap-2 opacity-50"
+          >
+            <ShoppingBag class="w-9 h-9" />
+            <span class="text-xs">没有找到可卸载的商店应用</span>
+          </div>
+
+          <div v-else class="space-y-1">
+            <div
+              v-for="uwp in filteredUwpApps"
+              :key="uwp.id"
+              @click="selectedUwpId = uwp.id"
+              @dblclick="uwpConfirmApp = uwp"
+              class="group flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl transition-all cursor-pointer"
+              :class="
+                selectedUwpId === uwp.id
+                  ? isDark
+                    ? 'bg-blue-500/20 ring-1 ring-blue-400/35'
+                    : 'bg-blue-50/95 ring-1 ring-blue-500/25'
+                  : isDark
+                    ? 'hover:bg-zinc-800/60'
+                    : 'hover:bg-zinc-100/80'
+              "
+            >
+              <div class="flex items-center gap-3 min-w-0 flex-1">
+                <div
+                  class="w-10 h-10 rounded-[11px] flex items-center justify-center shrink-0 border overflow-hidden"
+                  :class="
+                    isDark
+                      ? 'bg-zinc-800/90 border-zinc-700/70'
+                      : 'bg-white border-zinc-200/80 shadow-[0_1px_3px_rgba(0,0,0,0.05)]'
+                  "
+                >
+                  <img
+                    v-if="uwp.icon_data_url"
+                    :src="uwp.icon_data_url"
+                    :alt="uwp.name"
+                    class="w-6 h-6 object-contain"
+                  />
+                  <ShoppingBag v-else class="w-5 h-5 text-blue-500" />
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="font-medium text-[13.5px] truncate">{{ uwp.name }}</span>
+                    <span
+                      class="text-[10px] px-1.5 py-0.2 rounded-md font-medium shrink-0"
+                      :class="
+                        isDark
+                          ? 'bg-sky-500/15 text-sky-300'
+                          : 'bg-sky-50 text-sky-700 border border-sky-200/70'
+                      "
+                    >
+                      UWP
+                    </span>
+                  </div>
+                  <div
+                    class="flex items-center gap-1.5 text-[11.5px] truncate mt-0.5"
+                    :class="isDark ? 'text-zinc-400' : 'text-zinc-500'"
+                  >
+                    <span class="truncate">{{ uwp.publisher || "Microsoft Store" }}</span>
+                    <span class="opacity-40">·</span>
+                    <span class="font-mono text-[11px] shrink-0">v{{ uwp.version }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <span
+                v-if="uwp.size_bytes > 0"
+                class="px-2.5 py-1 rounded-lg font-mono text-xs font-medium tabular-nums whitespace-nowrap"
+                :class="isDark ? 'text-zinc-400' : 'text-zinc-500'"
+              >
+                {{ formatBytes(uwp.size_bytes) }}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <aside
+          class="w-[340px] xl:w-[370px] shrink-0 border-l flex flex-col overflow-hidden transition-colors"
+          :class="
+            isDark
+              ? 'bg-[#161619] border-zinc-800/80'
+              : 'bg-[#F8F9FA] border-zinc-200/90'
+          "
+        >
+          <div
+            v-if="!selectedUwpApp"
+            class="h-full flex flex-col items-center justify-center p-8 text-center opacity-50 gap-2"
+          >
+            <ShoppingBag class="w-8 h-8" />
+            <div class="text-xs">选择一款商店应用查看详情并卸载</div>
+          </div>
+
+          <div v-else class="p-5 space-y-4">
+            <div class="flex items-start gap-3.5">
+              <div
+                class="w-14 h-14 rounded-[15px] flex items-center justify-center shrink-0 border"
+                :class="
+                  isDark
+                    ? 'bg-zinc-800/90 border-zinc-700'
+                    : 'bg-white border-zinc-200/90 shadow-sm'
+                "
+              >
+                <img
+                  v-if="selectedUwpApp.icon_data_url"
+                  :src="selectedUwpApp.icon_data_url"
+                  class="w-9 h-9 object-contain"
+                />
+                <ShoppingBag v-else class="w-7 h-7 text-blue-500" />
+              </div>
+              <div class="min-w-0 flex-1 pt-0.5">
+                <h2 class="font-semibold text-[15px] leading-snug break-words">
+                  {{ selectedUwpApp.name }}
+                </h2>
+                <p
+                  class="text-xs mt-0.5 truncate"
+                  :class="isDark ? 'text-zinc-400' : 'text-zinc-500'"
+                >
+                  {{ selectedUwpApp.publisher || "Microsoft Store" }}
+                </p>
+              </div>
+            </div>
+
+            <div
+              class="grid grid-cols-3 gap-2 p-2.5 rounded-xl border text-center"
+              :class="
+                isDark
+                  ? 'bg-[#1F1F23] border-zinc-800'
+                  : 'bg-white border-zinc-200/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]'
+              "
+            >
+              <div>
+                <div class="text-[10.5px]" :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">
+                  占用空间
+                </div>
+                <div class="font-semibold text-xs mt-0.5 tabular-nums">
+                  {{ formatBytes(selectedUwpApp.size_bytes) }}
+                </div>
+              </div>
+              <div class="border-x" :class="isDark ? 'border-zinc-800' : 'border-zinc-100'">
+                <div class="text-[10.5px]" :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">
+                  架构
+                </div>
+                <div class="font-semibold text-xs mt-0.5">{{ selectedUwpApp.architecture }}</div>
+              </div>
+              <div>
+                <div class="text-[10.5px]" :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">
+                  版本
+                </div>
+                <div class="font-semibold text-xs mt-0.5 font-mono truncate px-1">
+                  {{ selectedUwpApp.version }}
+                </div>
+              </div>
+            </div>
+
+            <div class="space-y-2">
+              <button
+                @click="uwpConfirmApp = selectedUwpApp"
+                class="w-full py-2.5 px-4 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] text-white font-medium text-[13px] shadow-sm shadow-red-500/20 flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 class="w-4 h-4 shrink-0" />
+                <span>一键卸载商店应用</span>
+              </button>
+
+              <button
+                @click="handleOpenFolder(selectedUwpApp.install_location)"
+                class="w-full py-2 px-3 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
+                :class="
+                  isDark
+                    ? 'bg-zinc-800/80 border-zinc-700/80 text-zinc-200 hover:bg-zinc-800'
+                    : 'bg-white border-zinc-200/90 text-zinc-700 hover:bg-zinc-50'
+                "
+              >
+                <FolderOpen class="w-3.5 h-3.5 text-amber-500" />
+                <span>打开应用包目录</span>
+              </button>
+            </div>
+
+            <div
+              class="rounded-xl border p-3 space-y-2 text-[11px]"
+              :class="isDark ? 'bg-[#1D1D21] border-zinc-800' : 'bg-white border-zinc-200/70'"
+            >
+              <div>
+                <div :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">PackageFullName</div>
+                <div class="font-mono break-all mt-0.5 opacity-85">
+                  {{ selectedUwpApp.package_full_name }}
+                </div>
+              </div>
+              <div class="pt-1.5 border-t" :class="isDark ? 'border-zinc-800' : 'border-zinc-100'">
+                <div :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">安装位置</div>
+                <div class="font-mono break-all mt-0.5 opacity-85">
+                  {{ selectedUwpApp.install_location }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Classic Win32 Desktop Apps Split View -->
+      <div v-else class="flex-1 flex min-h-0">
         <!-- CENTER: Clean macOS App List -->
         <section
           class="flex-1 overflow-y-auto px-3 py-2.5 transition-colors"
@@ -1096,13 +1474,28 @@ onBeforeUnmount(() => {
 
               <!-- Primary & Secondary Actions -->
               <div class="mt-3.5 space-y-2">
-                <button
-                  @click="openUninstallConfirm(selectedApp)"
-                  class="w-full py-2.5 px-4 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] active:scale-[0.99] text-white font-medium text-[13px] shadow-sm shadow-red-500/20 flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
-                >
-                  <Trash2 class="w-4 h-4 shrink-0" />
-                  <span>卸载应用并清理残留</span>
-                </button>
+                <div class="flex items-center gap-2">
+                  <button
+                    @click="openUninstallConfirm(selectedApp)"
+                    class="flex-1 py-2.5 px-3 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] active:scale-[0.99] text-white font-medium text-[13px] shadow-sm shadow-red-500/20 flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 class="w-4 h-4 shrink-0" />
+                    <span>卸载应用</span>
+                  </button>
+                  <button
+                    @click="openForceRemove(selectedApp)"
+                    class="py-2.5 px-3 rounded-xl border font-medium text-xs flex items-center justify-center gap-1 transition cursor-pointer whitespace-nowrap"
+                    :class="
+                      isDark
+                        ? 'bg-amber-500/15 border-amber-500/35 text-amber-300 hover:bg-amber-500/25'
+                        : 'bg-amber-50 border-amber-200 text-amber-700 hover:bg-amber-100'
+                    "
+                    title="强制卸载：跳过自带卸载器，检测并结束占用进程后彻底清除"
+                  >
+                    <Zap class="w-3.5 h-3.5 shrink-0" />
+                    <span>强制卸载</span>
+                  </button>
+                </div>
 
                 <div class="grid grid-cols-3 gap-1.5">
                   <button
@@ -1261,6 +1654,13 @@ onBeforeUnmount(() => {
         >
           <Trash2 class="w-3.5 h-3.5" />
           <span>卸载并清理残留</span>
+        </button>
+        <button
+          @click="openForceRemove(ctxMenu.app)"
+          class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2.5 text-amber-500 hover:bg-amber-500 hover:text-white transition cursor-pointer"
+        >
+          <Zap class="w-3.5 h-3.5" />
+          <span>强制卸载 (含进程解锁)</span>
         </button>
         <button
           @click="openResidualScanDirect(ctxMenu.app)"
@@ -1479,6 +1879,58 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-else>
+            <!-- Locking Processes Warning Panel (Win32 Restart Manager) -->
+            <div
+              v-if="checkingLocks || lockingProcesses.length > 0"
+              class="px-5 py-2.5 border-b text-xs"
+              :class="
+                isDark
+                  ? 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
+              "
+            >
+              <div v-if="checkingLocks" class="flex items-center gap-2">
+                <Loader2 class="w-3.5 h-3.5 animate-spin text-amber-500" />
+                <span>正在检测是否有后台进程占用目标文件...</span>
+              </div>
+              <div v-else class="space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5 font-medium">
+                    <AlertTriangle class="w-4 h-4 text-amber-500 shrink-0" />
+                    <span>检测到 {{ lockingProcesses.length }} 个正在占用文件的进程，建议先结束再清理：</span>
+                  </div>
+                  <button
+                    @click="handleKillAllLockingProcesses"
+                    class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    一键结束全部
+                  </button>
+                </div>
+                <div class="flex flex-wrap gap-1.5">
+                  <div
+                    v-for="proc in lockingProcesses"
+                    :key="proc.pid"
+                    class="flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px]"
+                    :class="
+                      isDark
+                        ? 'bg-zinc-900/80 border-amber-500/30'
+                        : 'bg-white border-amber-300/80'
+                    "
+                  >
+                    <span class="font-medium">{{ proc.app_name }}</span>
+                    <span class="font-mono opacity-60">PID {{ proc.pid }}</span>
+                    <button
+                      @click="handleKillLockingProcess(proc.pid)"
+                      class="ml-0.5 text-red-500 hover:text-red-400 cursor-pointer"
+                      title="立即结束该进程"
+                    >
+                      <OctagonX class="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div
               class="px-5 py-2.5 border-b flex items-center justify-between text-xs"
               :class="
@@ -1651,6 +2103,23 @@ onBeforeUnmount(() => {
           </div>
 
           <div
+            v-if="cleanReport.scheduled_reboot_paths && cleanReport.scheduled_reboot_paths.length > 0"
+            class="rounded-xl bg-blue-500/10 border border-blue-500/30 p-3 space-y-1 text-xs text-blue-600 dark:text-blue-300 max-h-36 overflow-y-auto"
+          >
+            <div class="flex items-center gap-1.5 font-medium">
+              <Zap class="w-3.5 h-3.5" />
+              <span>以下 {{ cleanReport.scheduled_reboot_paths.length }} 项被系统锁定，已登记在下次重启 Windows 时自动删除：</span>
+            </div>
+            <div
+              v-for="(p, idx) in cleanReport.scheduled_reboot_paths"
+              :key="idx"
+              class="font-mono text-[11px]"
+            >
+              • {{ p }}
+            </div>
+          </div>
+
+          <div
             v-if="cleanReport.errors.length > 0"
             class="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 space-y-1 text-xs text-amber-600 dark:text-amber-300 max-h-36 overflow-y-auto"
           >
@@ -1669,6 +2138,78 @@ onBeforeUnmount(() => {
               class="px-6 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
             >
               完成
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== UWP Uninstall Confirm Modal ==================== -->
+    <div
+      v-if="uwpConfirmApp"
+      class="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-6"
+    >
+      <div
+        class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden"
+        :class="
+          isDark
+            ? 'bg-[#1E1E22] border-zinc-700/80 text-zinc-100'
+            : 'bg-white border-zinc-200 text-zinc-900'
+        "
+      >
+        <div
+          class="flex items-center justify-between px-5 py-3.5 border-b"
+          :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
+        >
+          <span class="text-sm font-semibold">卸载 Windows 商店应用</span>
+          <button
+            v-if="!uwpUninstalling"
+            @click="uwpConfirmApp = null"
+            class="p-1 rounded-lg cursor-pointer"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+        <div class="p-5 space-y-4">
+          <div class="flex items-center gap-3">
+            <div
+              class="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0"
+              :class="isDark ? 'bg-zinc-800 border-zinc-700' : 'bg-zinc-50 border-zinc-200'"
+            >
+              <img
+                v-if="uwpConfirmApp.icon_data_url"
+                :src="uwpConfirmApp.icon_data_url"
+                class="w-7 h-7 object-contain"
+              />
+              <ShoppingBag v-else class="w-5 h-5 text-blue-500" />
+            </div>
+            <div class="min-w-0">
+              <div class="font-semibold text-sm truncate">{{ uwpConfirmApp.name }}</div>
+              <div class="text-xs font-mono opacity-60 truncate">
+                {{ uwpConfirmApp.package_full_name }}
+              </div>
+            </div>
+          </div>
+          <p class="text-xs leading-relaxed" :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">
+            将调用 Windows 原生 <code class="font-mono">Remove-AppxPackage</code> 完整移除该 UWP 应用包及其本地应用数据。
+          </p>
+          <div class="flex justify-end gap-2">
+            <button
+              @click="uwpConfirmApp = null"
+              :disabled="uwpUninstalling"
+              class="px-4 py-1.5 rounded-xl border text-xs font-medium cursor-pointer disabled:opacity-40"
+              :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+            >
+              取消
+            </button>
+            <button
+              @click="executeUninstallUwp"
+              :disabled="uwpUninstalling"
+              class="flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+            >
+              <Loader2 v-if="uwpUninstalling" class="w-3.5 h-3.5 animate-spin" />
+              <Trash2 v-else class="w-3.5 h-3.5" />
+              <span>{{ uwpUninstalling ? "正在卸载..." : "确认卸载" }}</span>
             </button>
           </div>
         </div>
