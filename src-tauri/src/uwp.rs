@@ -1,3 +1,4 @@
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,6 +11,83 @@ use crate::models::UwpApp;
 use crate::scanner::fast_directory_size;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[link(name = "shlwapi")]
+extern "system" {
+    fn SHLoadIndirectString(
+        psz_source: *const u16,
+        psz_out_buf: *mut u16,
+        cch_out_buf: u32,
+        ppv_reserved: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn resolve_indirect_string(indirect: &str) -> Option<String> {
+    let src = to_wide(indirect);
+    let mut buf = [0u16; 512];
+    let hr = unsafe {
+        SHLoadIndirectString(
+            src.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if hr == 0 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let resolved = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if !resolved.is_empty() && !resolved.starts_with("@{") && !resolved.starts_with("ms-resource:") {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn resolve_uwp_localized_name(
+    pkg_full_name: &str,
+    pkg_name: &str,
+    raw_display_name: Option<&str>,
+) -> Option<String> {
+    let raw = raw_display_name?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.starts_with("ms-resource:") {
+        return Some(raw.to_string());
+    }
+
+    let key = raw.trim_start_matches("ms-resource:").trim_start_matches('/');
+    let mut candidates = vec![format!("@{{{}?{}}}", pkg_full_name, raw)];
+    if !key.contains('/') {
+        candidates.push(format!(
+            "@{{{}?ms-resource://{}/Resources/{}}}",
+            pkg_full_name, pkg_name, key
+        ));
+        candidates.push(format!(
+            "@{{{}?ms-resource://{}/{}}}",
+            pkg_full_name, pkg_name, key
+        ));
+    } else {
+        candidates.push(format!(
+            "@{{{}?ms-resource://{}/{}}}",
+            pkg_full_name, pkg_name, key
+        ));
+    }
+
+    for cand in candidates {
+        if let Some(resolved) = resolve_indirect_string(&cand) {
+            return Some(resolved);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Deserialize)]
 struct RawAppx {
@@ -78,11 +156,16 @@ if ($null -eq $pkgs) { '[]' } else { @($pkgs) | ConvertTo-Json -Compress -Depth 
             }
 
             let manifest_info = parse_appx_manifest(Path::new(&install_loc));
-            let display_name = manifest_info
-                .display_name
-                .unwrap_or_else(|| prettify_package_name(&raw_name));
+            let display_name = resolve_uwp_localized_name(
+                &pkg_full,
+                &raw_name,
+                manifest_info.display_name.as_deref(),
+            )
+            .unwrap_or_else(|| prettify_package_name(&raw_name));
             let publisher = manifest_info
                 .publisher_display_name
+                .as_deref()
+                .and_then(|p| resolve_uwp_localized_name(&pkg_full, &raw_name, Some(p)))
                 .unwrap_or_else(|| clean_publisher_dn(&raw.publisher.unwrap_or_default()));
 
             let icon_data_url =
@@ -157,7 +240,7 @@ fn parse_appx_manifest(install_dir: &Path) -> ManifestMeta {
         let start = xml.find(&open)? + open.len();
         let end = xml[start..].find(&close)? + start;
         let val = xml[start..end].trim().to_string();
-        if val.is_empty() || val.starts_with("ms-resource:") {
+        if val.is_empty() {
             None
         } else {
             Some(val)

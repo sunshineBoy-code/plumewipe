@@ -43,12 +43,38 @@ jobs:
       - name: Build NSIS installer and portable binary
         run: pnpm tauri build
 
-      - name: Prepare release artifacts
+      - name: Prepare release artifacts and Chinese release notes
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force release-assets | Out-Null
           Copy-Item "src-tauri/target/release/bundle/nsis/*-setup.exe" "release-assets/"
           Copy-Item "src-tauri/target/release/wispdrop.exe" "release-assets/Wispdrop.exe"
+
+          $tag = "${{ github.ref_name }}"
+          $notesFile = "release-assets/RELEASE_NOTES.md"
+          if ((Test-Path "CHANGELOG.md") -and ($tag -match "^v\d+\.\d+\.\d+")) {
+            $lines = Get-Content "CHANGELOG.md" -Encoding UTF8
+            $collecting = $false
+            $out = @()
+            foreach ($line in $lines) {
+              if ($line -match "^##\s+$([regex]::Escape($tag))\b") {
+                $collecting = $true
+                continue
+              }
+              if ($collecting -and ($line -match "^##\s+v" -or $line -eq "---")) {
+                break
+              }
+              if ($collecting) {
+                $out += $line
+              }
+            }
+            if ($out.Count -gt 0) {
+              ($out -join "`n").Trim() | Set-Content -Path $notesFile -Encoding UTF8
+            }
+          }
+          if (-not (Test-Path $notesFile)) {
+            "### 更新说明`n- 包含常规功能优化与问题修复，欢迎下载体验。" | Set-Content -Path $notesFile -Encoding UTF8
+          }
           Get-ChildItem release-assets
 
       - name: Publish GitHub Release
@@ -56,7 +82,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: "净卸 · Wispdrop ${{ github.ref_name }}"
-          generate_release_notes: true
+          body_path: release-assets/RELEASE_NOTES.md
           make_latest: true
           files: |
             release-assets/*-setup.exe

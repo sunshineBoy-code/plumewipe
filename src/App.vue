@@ -93,6 +93,29 @@ const lockingProcesses = ref<LockingProcess[]>([]);
 const checkingLocks = ref(false);
 const isForceMode = ref(false);
 
+// Recycle Bin option for residual file cleanup (default OFF, persisted in localStorage)
+const useRecycleBin = ref(localStorage.getItem("wispdrop_recycle_bin") === "true");
+function toggleRecycleBin() {
+  useRecycleBin.value = !useRecycleBin.value;
+  localStorage.setItem("wispdrop_recycle_bin", useRecycleBin.value ? "true" : "false");
+}
+
+// Anti-jump batched size updates from Phase 2 background scanner
+const pendingSizeUpdates = new Map<string, number>();
+let sizeFlushTimer: ReturnType<typeof setTimeout> | null = null;
+function flushPendingSizes() {
+  if (sizeFlushTimer) {
+    clearTimeout(sizeFlushTimer);
+    sizeFlushTimer = null;
+  }
+  if (pendingSizeUpdates.size === 0) return;
+  for (const [id, sizeBytes] of pendingSizeUpdates.entries()) {
+    const target = apps.value.find((a) => a.id === id);
+    if (target) target.size_bytes = sizeBytes;
+  }
+  pendingSizeUpdates.clear();
+}
+
 let unlistenSizeUpdated: UnlistenFn | null = null;
 let unlistenSizesDone: UnlistenFn | null = null;
 
@@ -167,6 +190,72 @@ async function handleDownloadUpdate() {
     downloadingUpdate.value = false;
   }
 }
+
+interface ChangelogSection {
+  heading: string;
+  items: { title: string; text: string }[];
+}
+
+const parsedReleaseNotes = computed<ChangelogSection[]>(() => {
+  const raw = updateInfo.value?.release_notes?.trim();
+  if (!raw) return [];
+
+  const headingMap: Record<string, string> = {
+    "what's changed": "更新内容",
+    "whats changed": "更新内容",
+    "new features": "新增功能",
+    features: "新增功能",
+    "bug fixes": "问题修复",
+    improvements: "体验优化",
+    "new contributors": "新增贡献者",
+  };
+
+  const sections: ChangelogSection[] = [];
+  let current: ChangelogSection = { heading: "更新说明", items: [] };
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line === "---") continue;
+    // Skip GitHub auto-generated Full Changelog link line
+    if (/^\*{0,2}full changelog\*{0,2}\s*:/i.test(line)) continue;
+
+    // Heading line (`## ...` or `### ...`)
+    const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+    if (headingMatch) {
+      if (current.items.length > 0) sections.push(current);
+      const rawTitle = headingMatch[1].replace(/\*\*/g, "").trim();
+      const mapped = headingMap[rawTitle.toLowerCase()] ?? rawTitle;
+      current = { heading: mapped, items: [] };
+      continue;
+    }
+
+    // Bullet item (`- ...` or `* ...`) or plain text
+    let content = line.replace(/^[-*•]\s+/, "").trim();
+    // Strip GitHub auto-notes trailing `by @user in https://github.com/...`
+    content = content.replace(/\s+by\s+@[\w-]+\s+in\s+https?:\/\/\S+$/i, "").trim();
+    // Strip conventional commit prefix like `feat(v0.2.0): `
+    content = content.replace(/^(feat|fix|chore|refactor|perf|docs)(\([^)]+\))?:\s*/i, "");
+    // Clean inline code backticks
+    content = content.replace(/`([^`]+)`/g, "$1");
+
+    // Extract optional bold title `**标题**：正文`
+    const boldMatch = content.match(/^\*\*(.+?)\*\*\s*[:：\-—]?\s*(.*)$/);
+    if (boldMatch) {
+      current.items.push({
+        title: boldMatch[1].trim(),
+        text: boldMatch[2].replace(/\*\*/g, "").trim(),
+      });
+    } else {
+      current.items.push({
+        title: "",
+        text: content.replace(/\*\*/g, "").trim(),
+      });
+    }
+  }
+
+  if (current.items.length > 0) sections.push(current);
+  return sections;
+});
 
 async function handleOpenExternalUrl(url: string) {
   try {
@@ -489,6 +578,24 @@ function openUninstallConfirm(app: InstalledApp) {
   cleanReport.value = null;
   monitorInfo.value = "";
   modalStage.value = "confirm";
+  // Pre-check whether the app is currently running before launching its uninstaller
+  if (app.install_location) {
+    checkingLocks.value = true;
+    invoke<LockingProcess[]>("find_locking_processes", {
+      paths: [app.install_location],
+    })
+      .then((procs) => {
+        if (activeApp.value?.id === app.id && modalStage.value === "confirm") {
+          lockingProcesses.value = procs;
+        }
+      })
+      .catch(() => {
+        lockingProcesses.value = [];
+      })
+      .finally(() => {
+        checkingLocks.value = false;
+      });
+  }
 }
 
 async function openForceRemove(app: InstalledApp) {
@@ -559,7 +666,13 @@ async function handleKillLockingProcess(pid: number) {
   try {
     await invoke("terminate_locking_process", { pid });
     showToast(`已结束占用进程 (PID ${pid})`);
-    await refreshLockingProcesses(residuals.value);
+    if (modalStage.value === "confirm" && activeApp.value?.install_location) {
+      lockingProcesses.value = await invoke<LockingProcess[]>("find_locking_processes", {
+        paths: [activeApp.value.install_location],
+      });
+    } else {
+      await refreshLockingProcesses(residuals.value);
+    }
   } catch (e) {
     showToast(String(e));
   }
@@ -574,7 +687,13 @@ async function handleKillAllLockingProcesses() {
     }
   }
   showToast("已尝试结束所有占用进程");
-  await refreshLockingProcesses(residuals.value);
+  if (modalStage.value === "confirm" && activeApp.value?.install_location) {
+    lockingProcesses.value = await invoke<LockingProcess[]>("find_locking_processes", {
+      paths: [activeApp.value.install_location],
+    });
+  } else {
+    await refreshLockingProcesses(residuals.value);
+  }
 }
 
 async function runResidualScanOnly(app: InstalledApp) {
@@ -635,6 +754,7 @@ async function executeCleanResiduals() {
       appName: app.name,
       targets,
       scheduleRebootOnLock: true,
+      useRecycleBin: useRecycleBin.value,
     });
     cleanReport.value = report;
     modalStage.value = "report";
@@ -668,12 +788,13 @@ function handleGlobalKeydown(e: KeyboardEvent) {
 onMounted(async () => {
   unlistenSizeUpdated = await listen<AppSizeUpdate>("app-size-updated", (event) => {
     const { id, size_bytes } = event.payload;
-    const target = apps.value.find((a) => a.id === id);
-    if (target) {
-      target.size_bytes = size_bytes;
+    pendingSizeUpdates.set(id, size_bytes);
+    if (!sizeFlushTimer) {
+      sizeFlushTimer = setTimeout(flushPendingSizes, 500);
     }
   });
   unlistenSizesDone = await listen("app-sizes-done", () => {
+    flushPendingSizes();
     sizingInProgress.value = false;
   });
 
@@ -1750,6 +1871,54 @@ onBeforeUnmount(() => {
 
         <!-- Stage: Confirm -->
         <div v-if="modalStage === 'confirm'" class="p-5 space-y-4">
+          <!-- Pre-uninstall Running Process Detection -->
+          <div
+            v-if="checkingLocks || lockingProcesses.length > 0"
+            class="rounded-xl border p-3 text-xs"
+            :class="
+              isDark
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+            "
+          >
+            <div v-if="checkingLocks" class="flex items-center gap-2">
+              <Loader2 class="w-3.5 h-3.5 animate-spin text-amber-500" />
+              <span>正在检测该软件是否有运行中的进程...</span>
+            </div>
+            <div v-else class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 font-medium">
+                  <AlertTriangle class="w-4 h-4 text-amber-500 shrink-0" />
+                  <span>检测到该软件正在运行（{{ lockingProcesses.length }} 个进程），建议先关闭再卸载：</span>
+                </div>
+                <button
+                  @click="handleKillAllLockingProcesses"
+                  class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                >
+                  一键关闭进程
+                </button>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <div
+                  v-for="proc in lockingProcesses"
+                  :key="proc.pid"
+                  class="flex items-center gap-1.5 px-2 py-0.5 rounded-lg border text-[11px]"
+                  :class="isDark ? 'bg-zinc-900/80 border-amber-500/30' : 'bg-white border-amber-300/80'"
+                >
+                  <span class="font-medium">{{ proc.app_name }}</span>
+                  <span class="font-mono opacity-60">PID {{ proc.pid }}</span>
+                  <button
+                    @click="handleKillLockingProcess(proc.pid)"
+                    class="text-red-500 hover:text-red-400 cursor-pointer"
+                    title="结束该进程"
+                  >
+                    <OctagonX class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div
             class="rounded-xl border p-3.5 space-y-2 text-xs"
             :class="isDark ? 'bg-zinc-900/70 border-zinc-800' : 'bg-zinc-50 border-zinc-200/70'"
@@ -2034,12 +2203,25 @@ onBeforeUnmount(() => {
               class="px-5 py-3.5 border-t flex items-center justify-between gap-4"
               :class="isDark ? 'border-zinc-800 bg-zinc-900/50' : 'border-zinc-100 bg-zinc-50/80'"
             >
-              <div
-                class="text-[11.5px] flex items-center gap-1.5"
-                :class="isDark ? 'text-zinc-400' : 'text-zinc-500'"
-              >
-                <ShieldCheck class="w-4 h-4 text-emerald-500 shrink-0" />
-                <span>清理前自动导出 .reg 注册表备份</span>
+              <div class="flex flex-col gap-1">
+                <label class="flex items-center gap-2 text-xs cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    :checked="useRecycleBin"
+                    @change="toggleRecycleBin"
+                    class="rounded accent-blue-600"
+                  />
+                  <span :class="isDark ? 'text-zinc-200' : 'text-zinc-700'">
+                    删除文件时移入回收站（便于误删恢复）
+                  </span>
+                </label>
+                <div
+                  class="text-[11px] flex items-center gap-1.5"
+                  :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+                >
+                  <ShieldCheck class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                  <span>注册表清理前始终自动导出 .reg 备份</span>
+                </div>
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <button
@@ -2319,11 +2501,37 @@ onBeforeUnmount(() => {
             </div>
 
             <div
-              v-if="updateInfo.release_notes"
-              class="rounded-xl border p-3 text-xs leading-relaxed max-h-40 overflow-y-auto whitespace-pre-wrap"
-              :class="isDark ? 'bg-zinc-900/70 border-zinc-800 text-zinc-300' : 'bg-zinc-50 border-zinc-200 text-zinc-600'"
+              v-if="parsedReleaseNotes.length > 0"
+              class="rounded-xl border p-3.5 space-y-3 text-xs max-h-52 overflow-y-auto"
+              :class="isDark ? 'bg-zinc-900/70 border-zinc-800 text-zinc-300' : 'bg-zinc-50 border-zinc-200 text-zinc-700'"
             >
-              {{ updateInfo.release_notes }}
+              <div v-for="(sec, sIdx) in parsedReleaseNotes" :key="sIdx" class="space-y-1.5">
+                <div
+                  class="text-[11.5px] font-semibold flex items-center gap-1.5"
+                  :class="isDark ? 'text-zinc-200' : 'text-zinc-800'"
+                >
+                  <span class="w-1 h-3 rounded-full bg-blue-500 inline-block" />
+                  <span>{{ sec.heading }}</span>
+                </div>
+                <ul class="space-y-1.5 pl-2.5">
+                  <li
+                    v-for="(it, iIdx) in sec.items"
+                    :key="iIdx"
+                    class="flex items-start gap-2 leading-relaxed"
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full bg-blue-500/70 mt-1.5 shrink-0" />
+                    <div class="min-w-0">
+                      <strong
+                        v-if="it.title"
+                        :class="isDark ? 'text-zinc-100' : 'text-zinc-900'"
+                      >
+                        {{ it.title }}：
+                      </strong>
+                      <span>{{ it.text }}</span>
+                    </div>
+                  </li>
+                </ul>
+              </div>
             </div>
 
             <div class="flex items-center justify-end gap-2">

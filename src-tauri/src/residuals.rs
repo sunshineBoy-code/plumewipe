@@ -1,9 +1,15 @@
 use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::{null, null_mut};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::UI::Shell::{
+    SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+    SHFILEOPSTRUCTW,
+};
 use winreg::enums::*;
 use winreg::{RegKey, HKEY};
 
@@ -434,6 +440,7 @@ pub fn clean_selected_residuals(
     app_name: &str,
     targets: &[CleanTarget],
     schedule_reboot_on_lock: bool,
+    use_recycle_bin: bool,
 ) -> CleanReport {
     let protected_roots = build_protected_roots();
     let mut deleted_count = 0usize;
@@ -485,7 +492,12 @@ pub fn clean_selected_residuals(
                 }
                 let sz = fast_directory_size(p, 25_000);
                 clear_readonly_recursive(p);
-                match std::fs::remove_dir_all(p) {
+                let del_res = if use_recycle_bin {
+                    move_to_recycle_bin(p)
+                } else {
+                    std::fs::remove_dir_all(p).map_err(|e| e.to_string())
+                };
+                match del_res {
                     Ok(_) => {
                         deleted_count += 1;
                         freed_bytes = freed_bytes.saturating_add(sz);
@@ -513,7 +525,12 @@ pub fn clean_selected_residuals(
                         let _ = std::fs::set_permissions(p, perms);
                     }
                 }
-                match std::fs::remove_file(p) {
+                let del_res = if use_recycle_bin {
+                    move_to_recycle_bin(p)
+                } else {
+                    std::fs::remove_file(p).map_err(|e| e.to_string())
+                };
+                match del_res {
                     Ok(_) => {
                         deleted_count += 1;
                         freed_bytes = freed_bytes.saturating_add(sz);
@@ -563,6 +580,31 @@ pub fn clean_selected_residuals(
         backup_dir: backup_dir_path.map(|p| p.to_string_lossy().to_string()),
         scheduled_reboot_paths,
         errors,
+    }
+}
+
+fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    // SHFileOperationW requires a double-null-terminated UTF-16 string
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide.as_ptr(),
+        pTo: null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: null_mut(),
+        lpszProgressTitle: null(),
+    };
+
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && op.fAnyOperationsAborted == 0 {
+        Ok(())
+    } else {
+        Err(format!("移入回收站失败 (错误码 {})", code))
     }
 }
 
