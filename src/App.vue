@@ -10,23 +10,28 @@ import {
   ArrowUp,
   Boxes,
   CheckCircle2,
+  CheckSquare,
   Copy,
   Cpu,
   Database,
   Download,
   ExternalLink,
+  FileDown,
   FileText,
   Folder,
   FolderOpen,
   HardDrive,
+  History,
   Layers,
   Loader2,
   Minus,
+  Monitor,
   Moon,
   OctagonX,
   Package,
   RefreshCw,
   Search,
+  Settings,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
@@ -41,13 +46,16 @@ import {
 import type {
   AppSizeUpdate,
   ArchFilter,
+  CleanHistoryRecord,
   CleanReport,
   CleanTarget,
+  DownloadProgress,
   InstalledApp,
   LockingProcess,
   ResidualItem,
   SortField,
   SortOrder,
+  ThemeMode,
   UninstallMonitorResult,
   UpdateInfo,
   UwpApp,
@@ -55,11 +63,28 @@ import type {
 
 const appWindow = getCurrentWindow();
 
-// Theme: default to crisp macOS Light theme, persisted in localStorage
-const isDark = ref(localStorage.getItem("pure_theme") === "dark");
+// Theme: supports "system" | "light" | "dark", persisted in localStorage
+const systemDark = ref(window.matchMedia("(prefers-color-scheme: dark)").matches);
+const savedTheme = localStorage.getItem("pure_theme");
+const themeMode = ref<ThemeMode>(
+  savedTheme === "dark" || savedTheme === "light" || savedTheme === "system"
+    ? savedTheme
+    : "light"
+);
+const isDark = computed(() =>
+  themeMode.value === "system" ? systemDark.value : themeMode.value === "dark"
+);
+function setThemeMode(mode: ThemeMode) {
+  themeMode.value = mode;
+  localStorage.setItem("pure_theme", mode);
+}
 function toggleTheme() {
-  isDark.value = !isDark.value;
-  localStorage.setItem("pure_theme", isDark.value ? "dark" : "light");
+  setThemeMode(isDark.value ? "light" : "dark");
+}
+const autoCheckUpdate = ref(localStorage.getItem("wispdrop_auto_update") !== "false");
+function toggleAutoCheckUpdate() {
+  autoCheckUpdate.value = !autoCheckUpdate.value;
+  localStorage.setItem("wispdrop_auto_update", autoCheckUpdate.value ? "true" : "false");
 }
 
 const apps = ref<InstalledApp[]>([]);
@@ -118,6 +143,27 @@ function flushPendingSizes() {
 
 let unlistenSizeUpdated: UnlistenFn | null = null;
 let unlistenSizesDone: UnlistenFn | null = null;
+let unlistenDownloadProgress: UnlistenFn | null = null;
+
+// Bulk multi-select uninstall state
+const bulkMode = ref(false);
+const bulkSelectedIds = ref<Set<string>>(new Set());
+const bulkProgress = ref<{ active: boolean; currentIndex: number; total: number; currentName: string }>({
+  active: false,
+  currentIndex: 0,
+  total: 0,
+  currentName: "",
+});
+
+// Broken uninstaller fallback banner inside confirm modal
+const uninstallerMissingMsg = ref<string | null>(null);
+
+// Settings & History Modal + Export Menu
+const settingsModalOpen = ref(false);
+const settingsTab = ref<"general" | "history">("general");
+const cleanHistory = ref<CleanHistoryRecord[]>([]);
+const exportMenuOpen = ref(false);
+const downloadProgress = ref<DownloadProgress | null>(null);
 
 // Context Menu state
 const ctxMenu = ref<{
@@ -178,17 +224,171 @@ async function handleDownloadUpdate() {
   if (!info || !info.download_url) return;
   downloadingUpdate.value = true;
   updateError.value = null;
+  downloadProgress.value = { downloaded_bytes: 0, total_bytes: 0, percent: 0 };
   try {
     await invoke<string>("download_and_launch_update", {
       downloadUrl: info.download_url,
       assetName: info.asset_name || `Wispdrop_${info.latest_version}_x64-setup.exe`,
     });
-    showToast("新版本安装向导已启动，请按提示完成更新");
+    showToast("新版本安装向导已启动，主程序即将退出以完成更新");
   } catch (e) {
-    updateError.value = String(e);
+    const msg = String(e);
+    if (!msg.includes("已取消")) {
+      updateError.value = msg;
+    } else {
+      showToast(msg);
+    }
   } finally {
     downloadingUpdate.value = false;
+    downloadProgress.value = null;
   }
+}
+
+async function handleCancelDownload() {
+  try {
+    await invoke("cancel_update_download");
+  } catch {
+    // ignore
+  }
+}
+
+async function openSettingsModal(tab: "general" | "history" = "general") {
+  settingsTab.value = tab;
+  settingsModalOpen.value = true;
+  try {
+    cleanHistory.value = await invoke<CleanHistoryRecord[]>("get_clean_history");
+  } catch {
+    cleanHistory.value = [];
+  }
+}
+
+async function handleClearHistory() {
+  try {
+    await invoke("clear_clean_history");
+    cleanHistory.value = [];
+    showToast("已清空清理历史记录");
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+async function handleOpenBackupsRoot() {
+  try {
+    await invoke("open_backups_root");
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+async function handleClearSizeCache() {
+  try {
+    await invoke("clear_size_cache");
+    showToast("已清空体积缓存，正在重新核算...");
+    await loadApps();
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+async function handleExportList(format: "html" | "md" | "csv") {
+  exportMenuOpen.value = false;
+  try {
+    const savedPath = await invoke<string>("export_app_list", {
+      format,
+      apps: apps.value,
+      uwpApps: uwpApps.value,
+    });
+    showToast(`软件清单已导出至桌面：${savedPath.split("\\").pop()}`);
+    await invoke("open_folder", { path: savedPath });
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+function toggleBulkMode() {
+  bulkMode.value = !bulkMode.value;
+  if (!bulkMode.value) {
+    bulkSelectedIds.value = new Set();
+  }
+}
+
+function toggleBulkItem(id: string) {
+  const next = new Set(bulkSelectedIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  bulkSelectedIds.value = next;
+}
+
+const bulkSelectedApps = computed(() =>
+  apps.value.filter((a) => bulkSelectedIds.value.has(a.id))
+);
+const bulkSelectedBytes = computed(() =>
+  bulkSelectedApps.value.reduce((acc, a) => acc + a.size_bytes, 0)
+);
+
+async function executeBulkUninstall() {
+  const targets = [...bulkSelectedApps.value];
+  if (targets.length === 0) return;
+
+  bulkProgress.value = {
+    active: true,
+    currentIndex: 0,
+    total: targets.length,
+    currentName: targets[0].name,
+  };
+
+  const aggregatedResiduals: ResidualItem[] = [];
+  const seenPaths = new Set<string>();
+
+  for (let i = 0; i < targets.length; i++) {
+    const app = targets[i];
+    bulkProgress.value.currentIndex = i + 1;
+    bulkProgress.value.currentName = app.name;
+    try {
+      await invoke<UninstallMonitorResult>("start_standard_uninstall", {
+        app,
+        preferQuiet: true,
+      });
+    } catch {
+      // Continue remaining apps even if one uninstaller fails or is missing
+    }
+    try {
+      const found = await invoke<ResidualItem[]>("scan_residuals", { app });
+      for (const item of found) {
+        const key = `${item.kind}|${item.path.toLowerCase()}|${(item.value_name || "").toLowerCase()}`;
+        if (!seenPaths.has(key)) {
+          seenPaths.add(key);
+          aggregatedResiduals.push({
+            ...item,
+            id: `bulk_${aggregatedResiduals.length + 1}`,
+          });
+        }
+      }
+    } catch {
+      // ignore scan error
+    }
+  }
+
+  bulkProgress.value.active = false;
+  bulkMode.value = false;
+  bulkSelectedIds.value = new Set();
+
+  activeApp.value = {
+    ...targets[0],
+    name: `批量卸载汇总 (${targets.length} 款应用)`,
+    publisher: "Wispdrop 批量清理",
+    version: "",
+  };
+  residuals.value = aggregatedResiduals;
+  const preselected = new Set<string>();
+  for (const item of aggregatedResiduals) {
+    if (item.confidence === "High") preselected.add(item.id);
+  }
+  selectedResidualIds.value = preselected;
+  monitorInfo.value = `已完成 ${targets.length} 款应用的批量卸载`;
+  modalStage.value = "results";
+  refreshLockingProcesses(aggregatedResiduals);
+  await loadApps();
 }
 
 interface ChangelogSection {
@@ -572,6 +772,7 @@ function openUninstallConfirm(app: InstalledApp) {
   selectedAppId.value = app.id;
   activeApp.value = app;
   isForceMode.value = false;
+  uninstallerMissingMsg.value = null;
   residuals.value = [];
   lockingProcesses.value = [];
   selectedResidualIds.value = new Set();
@@ -603,6 +804,7 @@ async function openForceRemove(app: InstalledApp) {
   selectedAppId.value = app.id;
   activeApp.value = app;
   isForceMode.value = true;
+  uninstallerMissingMsg.value = null;
   cleanReport.value = null;
   monitorInfo.value = "强制卸载模式：跳过自带卸载程序，直接检测文件占用进程并彻底清除所有文件与注册表项";
   await runResidualScanOnly(app);
@@ -612,15 +814,24 @@ async function executeUninstallAndScan() {
   const app = activeApp.value;
   if (!app) return;
 
+  uninstallerMissingMsg.value = null;
   modalStage.value = "monitoring";
   monitorInfo.value = "";
   try {
-    const res = await invoke<UninstallMonitorResult>("start_standard_uninstall", { app });
+    const res = await invoke<UninstallMonitorResult>("start_standard_uninstall", {
+      app,
+      preferQuiet: false,
+    });
     monitorInfo.value = res.message;
     await runResidualScanOnly(app);
   } catch (e) {
+    const errStr = String(e);
     modalStage.value = "confirm";
-    showToast(String(e));
+    if (errStr.startsWith("UNINSTALLER_MISSING:")) {
+      uninstallerMissingMsg.value = errStr.replace("UNINSTALLER_MISSING:", "").trim();
+    } else {
+      showToast(errStr);
+    }
   }
 }
 
@@ -779,13 +990,21 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     e.preventDefault();
     if (!loading.value) loadApps();
   } else if (e.key === "Escape") {
+    exportMenuOpen.value = false;
     if (ctxMenu.value.visible) closeContextMenu();
+    else if (settingsModalOpen.value) settingsModalOpen.value = false;
     else if (updateModalOpen.value && !downloadingUpdate.value) updateModalOpen.value = false;
     else if (modalStage.value !== "closed") closeModal();
   }
 }
 
+const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+function onSystemThemeChange(e: MediaQueryListEvent) {
+  systemDark.value = e.matches;
+}
+
 onMounted(async () => {
+  mediaQuery.addEventListener("change", onSystemThemeChange);
   unlistenSizeUpdated = await listen<AppSizeUpdate>("app-size-updated", (event) => {
     const { id, size_bytes } = event.payload;
     pendingSizeUpdates.set(id, size_bytes);
@@ -797,6 +1016,9 @@ onMounted(async () => {
     flushPendingSizes();
     sizingInProgress.value = false;
   });
+  unlistenDownloadProgress = await listen<DownloadProgress>("update-download-progress", (event) => {
+    downloadProgress.value = event.payload;
+  });
 
   loadApps();
   loadUwpApps();
@@ -805,14 +1027,18 @@ onMounted(async () => {
   } catch {
     // ignore
   }
-  checkForUpdates(true);
+  if (autoCheckUpdate.value) {
+    checkForUpdates(true);
+  }
   window.addEventListener("click", closeContextMenu);
   window.addEventListener("keydown", handleGlobalKeydown);
 });
 
 onBeforeUnmount(() => {
+  mediaQuery.removeEventListener("change", onSystemThemeChange);
   if (unlistenSizeUpdated) unlistenSizeUpdated();
   if (unlistenSizesDone) unlistenSizesDone();
+  if (unlistenDownloadProgress) unlistenDownloadProgress();
   window.removeEventListener("click", closeContextMenu);
   window.removeEventListener("keydown", handleGlobalKeydown);
 });
@@ -1091,7 +1317,74 @@ onBeforeUnmount(() => {
         <div data-tauri-drag-region class="flex-1 h-full" />
 
         <!-- Toolbar Utilities + Window Buttons -->
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1">
+          <button
+            v-if="archFilter !== 'uwp'"
+            @click="toggleBulkMode"
+            class="px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+            :class="
+              bulkMode
+                ? 'bg-blue-600 text-white shadow-xs'
+                : isDark
+                  ? 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                  : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+            "
+            title="开启批量多选卸载模式"
+          >
+            <CheckSquare class="w-3.5 h-3.5" />
+            <span>{{ bulkMode ? "退出批量" : "批量" }}</span>
+          </button>
+
+          <!-- Export Dropdown -->
+          <div class="relative" @click.stop>
+            <button
+              @click="exportMenuOpen = !exportMenuOpen"
+              class="p-1.5 rounded-lg transition cursor-pointer"
+              :class="
+                isDark
+                  ? 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                  : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100'
+              "
+              title="导出装机软件清单 (HTML / Markdown / CSV)"
+            >
+              <FileDown class="w-4 h-4" />
+            </button>
+            <div
+              v-if="exportMenuOpen"
+              class="absolute right-0 mt-1.5 w-44 rounded-xl border shadow-xl py-1 text-xs z-50 backdrop-blur-xl"
+              :class="
+                isDark
+                  ? 'bg-zinc-900/95 border-zinc-700 text-zinc-100'
+                  : 'bg-white/95 border-zinc-200 text-zinc-800'
+              "
+            >
+              <div
+                class="px-3 py-1 text-[10.5px] font-medium"
+                :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+              >
+                导出装机软件清单至桌面
+              </div>
+              <button
+                @click="handleExportList('html')"
+                class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white transition cursor-pointer"
+              >
+                网页表格 (.html)
+              </button>
+              <button
+                @click="handleExportList('md')"
+                class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white transition cursor-pointer"
+              >
+                Markdown 清单 (.md)
+              </button>
+              <button
+                @click="handleExportList('csv')"
+                class="w-full px-3 py-1.5 text-left hover:bg-blue-500 hover:text-white transition cursor-pointer"
+              >
+                Excel 表格 (.csv)
+              </button>
+            </div>
+          </div>
+
           <button
             @click="refreshCurrentView"
             :disabled="loading || uwpLoading"
@@ -1104,6 +1397,19 @@ onBeforeUnmount(() => {
             title="刷新列表 (F5)"
           >
             <RefreshCw class="w-4 h-4" :class="{ 'animate-spin text-blue-500': loading || uwpLoading }" />
+          </button>
+
+          <button
+            @click="openSettingsModal('general')"
+            class="p-1.5 rounded-lg transition cursor-pointer"
+            :class="
+              isDark
+                ? 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'
+                : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100'
+            "
+            title="设置与清理历史记录"
+          >
+            <Settings class="w-4 h-4" />
           </button>
 
           <button
@@ -1378,7 +1684,7 @@ onBeforeUnmount(() => {
       <div v-else class="flex-1 flex min-h-0">
         <!-- CENTER: Clean macOS App List -->
         <section
-          class="flex-1 overflow-y-auto px-3 py-2.5 transition-colors"
+          class="flex-1 overflow-y-auto px-3 py-2.5 transition-colors relative"
           :class="isDark ? 'bg-[#1C1C20]' : 'bg-white'"
         >
           <div
@@ -1401,12 +1707,12 @@ onBeforeUnmount(() => {
             <div
               v-for="app in filteredApps"
               :key="app.id"
-              @click="selectedAppId = app.id"
-              @dblclick="openUninstallConfirm(app)"
+              @click="bulkMode ? toggleBulkItem(app.id) : (selectedAppId = app.id)"
+              @dblclick="!bulkMode && openUninstallConfirm(app)"
               @contextmenu="onRowContextMenu($event, app)"
               class="group flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl transition-all cursor-pointer"
               :class="
-                selectedAppId === app.id
+                (bulkMode ? bulkSelectedIds.has(app.id) : selectedAppId === app.id)
                   ? isDark
                     ? 'bg-blue-500/20 ring-1 ring-blue-400/35'
                     : 'bg-blue-50/95 ring-1 ring-blue-500/25'
@@ -1415,8 +1721,15 @@ onBeforeUnmount(() => {
                     : 'hover:bg-zinc-100/80'
               "
             >
-              <!-- Left: Squircle App Icon + Title & Subtitle -->
+              <!-- Left: Optional Bulk Checkbox + Squircle App Icon + Title & Subtitle -->
               <div class="flex items-center gap-3 min-w-0 flex-1">
+                <input
+                  v-if="bulkMode"
+                  type="checkbox"
+                  :checked="bulkSelectedIds.has(app.id)"
+                  @click.stop="toggleBulkItem(app.id)"
+                  class="rounded accent-blue-600 shrink-0"
+                />
                 <div
                   class="w-10 h-10 rounded-[11px] flex items-center justify-center shrink-0 border transition-colors"
                   :class="
@@ -1502,6 +1815,37 @@ onBeforeUnmount(() => {
                   {{ formatBytes(app.size_bytes) }}
                 </span>
               </div>
+            </div>
+          </div>
+
+          <!-- Floating Bulk Uninstall Action Bar -->
+          <div
+            v-if="bulkMode && bulkSelectedApps.length > 0"
+            class="sticky bottom-3 mt-3 mx-1 px-4 py-2.5 rounded-2xl border shadow-xl backdrop-blur-xl flex items-center justify-between gap-3"
+            :class="
+              isDark
+                ? 'bg-zinc-900/95 border-zinc-700 text-zinc-100'
+                : 'bg-white/95 border-zinc-200 text-zinc-900'
+            "
+          >
+            <div class="text-xs">
+              已选 <strong class="text-blue-500">{{ bulkSelectedApps.length }}</strong> 款应用
+              <span class="opacity-60 ml-1">（预计释放 {{ formatBytes(bulkSelectedBytes) }}）</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                @click="bulkSelectedIds = new Set()"
+                class="px-2.5 py-1 rounded-lg text-xs opacity-70 hover:opacity-100 cursor-pointer"
+              >
+                清空
+              </button>
+              <button
+                @click="executeBulkUninstall"
+                class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+                <span>批量卸载并清理</span>
+              </button>
             </div>
           </div>
         </section>
@@ -1871,6 +2215,32 @@ onBeforeUnmount(() => {
 
         <!-- Stage: Confirm -->
         <div v-if="modalStage === 'confirm'" class="p-5 space-y-4">
+          <!-- Missing / Broken Uninstaller Auto-Fallback Banner -->
+          <div
+            v-if="uninstallerMissingMsg"
+            class="rounded-xl border p-3.5 bg-red-500/10 border-red-500/30 text-xs space-y-2.5"
+          >
+            <div class="flex items-start gap-2 text-red-600 dark:text-red-300 font-medium">
+              <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <div>官方卸载程序已丢失或损坏，无法正常启动</div>
+                <div class="font-mono text-[11px] opacity-80 mt-0.5 break-all">
+                  {{ uninstallerMissingMsg }}
+                </div>
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-1">
+              <span class="opacity-75">建议直接切换为「强制卸载」，扫描并彻底清除所有文件与注册表项：</span>
+              <button
+                @click="openForceRemove(activeApp)"
+                class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Zap class="w-3.5 h-3.5" />
+                <span>立即强制卸载</span>
+              </button>
+            </div>
+          </div>
+
           <!-- Pre-uninstall Running Process Detection -->
           <div
             v-if="checkingLocks || lockingProcesses.length > 0"
@@ -2534,11 +2904,48 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <!-- Live Update Download Progress Bar -->
+            <div v-if="downloadingUpdate && downloadProgress" class="space-y-1.5">
+              <div class="flex items-center justify-between text-[11.5px] font-mono">
+                <span class="text-blue-500 font-medium">
+                  正在下载安装包 {{ downloadProgress.total_bytes > 0 ? `${downloadProgress.percent}%` : "..." }}
+                </span>
+                <span :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">
+                  {{ formatBytes(downloadProgress.downloaded_bytes) }}
+                  <template v-if="downloadProgress.total_bytes > 0">
+                    / {{ formatBytes(downloadProgress.total_bytes) }}
+                  </template>
+                </span>
+              </div>
+              <div
+                class="w-full h-2 rounded-full overflow-hidden"
+                :class="isDark ? 'bg-zinc-800' : 'bg-zinc-200'"
+              >
+                <div
+                  class="h-full bg-blue-500 rounded-full transition-all duration-150"
+                  :style="{
+                    width:
+                      downloadProgress.total_bytes > 0
+                        ? `${Math.max(4, downloadProgress.percent)}%`
+                        : '35%',
+                  }"
+                />
+              </div>
+            </div>
+
             <div class="flex items-center justify-end gap-2">
               <button
+                v-if="downloadingUpdate"
+                @click="handleCancelDownload"
+                class="px-3.5 py-2 rounded-xl border text-xs font-medium cursor-pointer"
+                :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+              >
+                取消下载
+              </button>
+              <button
+                v-else
                 @click="handleOpenExternalUrl(updateInfo.release_url)"
-                :disabled="downloadingUpdate"
-                class="px-3.5 py-2 rounded-xl border text-xs font-medium cursor-pointer disabled:opacity-40"
+                class="px-3.5 py-2 rounded-xl border text-xs font-medium cursor-pointer"
                 :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
               >
                 浏览器下载
@@ -2551,9 +2958,221 @@ onBeforeUnmount(() => {
               >
                 <Loader2 v-if="downloadingUpdate" class="w-3.5 h-3.5 animate-spin" />
                 <Download v-else class="w-3.5 h-3.5" />
-                <span>{{ downloadingUpdate ? "正在下载安装包..." : "立即下载并安装" }}</span>
+                <span>{{ downloadingUpdate ? "下载中..." : "立即下载并安装" }}</span>
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== Bulk Uninstall Progress Modal ==================== -->
+    <div
+      v-if="bulkProgress.active"
+      class="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-6"
+    >
+      <div
+        class="w-full max-w-md rounded-2xl border shadow-2xl p-6 text-center space-y-4"
+        :class="
+          isDark
+            ? 'bg-[#1E1E22] border-zinc-700 text-zinc-100'
+            : 'bg-white border-zinc-200 text-zinc-900'
+        "
+      >
+        <Loader2 class="w-9 h-9 text-blue-500 animate-spin mx-auto" />
+        <div class="space-y-1">
+          <div class="text-sm font-semibold">
+            正在批量卸载 ({{ bulkProgress.currentIndex }} / {{ bulkProgress.total }})
+          </div>
+          <div class="text-xs opacity-75 truncate">{{ bulkProgress.currentName }}</div>
+        </div>
+        <button
+          @click="handleSkipWait"
+          class="px-4 py-1.5 rounded-xl border text-xs cursor-pointer"
+          :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+        >
+          跳过当前等待，继续下一个
+        </button>
+      </div>
+    </div>
+
+    <!-- ==================== Settings & Clean History Modal ==================== -->
+    <div
+      v-if="settingsModalOpen"
+      class="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-6"
+    >
+      <div
+        class="w-full max-w-xl rounded-2xl border shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+        :class="
+          isDark
+            ? 'bg-[#1E1E22] border-zinc-700/80 text-zinc-100'
+            : 'bg-white border-zinc-200 text-zinc-900'
+        "
+      >
+        <div
+          class="flex items-center justify-between px-5 py-3.5 border-b"
+          :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
+        >
+          <div class="flex items-center gap-1 p-0.5 rounded-xl border" :class="isDark ? 'bg-zinc-900 border-zinc-800' : 'bg-zinc-100 border-zinc-200/70'">
+            <button
+              @click="settingsTab = 'general'"
+              class="px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+              :class="
+                settingsTab === 'general'
+                  ? isDark ? 'bg-zinc-800 text-white' : 'bg-white text-zinc-900 shadow-xs'
+                  : 'opacity-60 hover:opacity-100'
+              "
+            >
+              <Settings class="w-3.5 h-3.5" />
+              <span>常规设置</span>
+            </button>
+            <button
+              @click="settingsTab = 'history'"
+              class="px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+              :class="
+                settingsTab === 'history'
+                  ? isDark ? 'bg-zinc-800 text-white' : 'bg-white text-zinc-900 shadow-xs'
+                  : 'opacity-60 hover:opacity-100'
+              "
+            >
+              <History class="w-3.5 h-3.5" />
+              <span>清理历史与备份 ({{ cleanHistory.length }})</span>
+            </button>
+          </div>
+          <button
+            @click="settingsModalOpen = false"
+            class="p-1 rounded-lg cursor-pointer"
+            :class="isDark ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-zinc-100 text-zinc-500'"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <!-- Tab: General Settings -->
+        <div v-if="settingsTab === 'general'" class="p-5 space-y-4 overflow-y-auto text-xs">
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <div class="font-medium text-[13px]">外观主题</div>
+              <div class="opacity-60 mt-0.5">支持浅色云母、深空灰或跟随 Windows 系统自动切换</div>
+            </div>
+            <div class="flex items-center p-0.5 rounded-xl border shrink-0" :class="isDark ? 'bg-zinc-900 border-zinc-800' : 'bg-zinc-100 border-zinc-200'">
+              <button
+                v-for="m in [
+                  { key: 'system', label: '跟随系统', icon: Monitor },
+                  { key: 'light', label: '浅色', icon: Sun },
+                  { key: 'dark', label: '深空灰', icon: Moon },
+                ] as const"
+                :key="m.key"
+                @click="setThemeMode(m.key)"
+                class="px-2.5 py-1 rounded-lg flex items-center gap-1 transition cursor-pointer"
+                :class="
+                  themeMode === m.key
+                    ? isDark ? 'bg-zinc-800 text-white' : 'bg-white text-zinc-900 shadow-xs'
+                    : 'opacity-60 hover:opacity-100'
+                "
+              >
+                <component :is="m.icon" class="w-3 h-3" />
+                <span>{{ m.label }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="border-t pt-4 flex items-center justify-between gap-4" :class="isDark ? 'border-zinc-800' : 'border-zinc-100'">
+            <div>
+              <div class="font-medium text-[13px]">清理残留文件时默认移入回收站</div>
+              <div class="opacity-60 mt-0.5">开启后误删残留文件可从 Windows 回收站找回；关闭则直接彻底删除</div>
+            </div>
+            <input
+              type="checkbox"
+              :checked="useRecycleBin"
+              @change="toggleRecycleBin"
+              class="w-4 h-4 accent-blue-600 cursor-pointer"
+            />
+          </div>
+
+          <div class="border-t pt-4 flex items-center justify-between gap-4" :class="isDark ? 'border-zinc-800' : 'border-zinc-100'">
+            <div>
+              <div class="font-medium text-[13px]">启动时自动检查新版本</div>
+              <div class="opacity-60 mt-0.5">在后台静默检查 GitHub Releases 并在左下角提醒</div>
+            </div>
+            <input
+              type="checkbox"
+              :checked="autoCheckUpdate"
+              @change="toggleAutoCheckUpdate"
+              class="w-4 h-4 accent-blue-600 cursor-pointer"
+            />
+          </div>
+
+          <div class="border-t pt-4 flex items-center justify-between gap-3" :class="isDark ? 'border-zinc-800' : 'border-zinc-100'">
+            <div>
+              <div class="font-medium text-[13px]">缓存与备份维护</div>
+              <div class="opacity-60 mt-0.5">管理本地磁盘体积缓存与自动导出的 .reg 注册表备份目录</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                @click="handleClearSizeCache"
+                class="px-3 py-1.5 rounded-xl border font-medium cursor-pointer"
+                :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 hover:bg-zinc-100'"
+              >
+                清空体积缓存
+              </button>
+              <button
+                @click="handleOpenBackupsRoot"
+                class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-medium cursor-pointer"
+              >
+                打开备份目录
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Clean History & Backups -->
+        <div v-else class="flex-1 flex flex-col min-h-0">
+          <div v-if="cleanHistory.length === 0" class="py-12 text-center text-xs opacity-50 space-y-2">
+            <History class="w-8 h-8 mx-auto" />
+            <div>暂无清理记录，完成卸载残留清理后将自动记录在此</div>
+          </div>
+          <div v-else class="flex-1 overflow-y-auto p-4 space-y-2">
+            <div
+              v-for="rec in cleanHistory"
+              :key="rec.id"
+              class="p-3 rounded-xl border flex items-center justify-between gap-3 text-xs"
+              :class="isDark ? 'bg-zinc-900/60 border-zinc-800' : 'bg-zinc-50 border-zinc-200/80'"
+            >
+              <div class="min-w-0">
+                <div class="font-medium truncate">{{ rec.app_name }}</div>
+                <div class="text-[11px] opacity-65 mt-0.5">
+                  {{ rec.timestamp }} · 清理 {{ rec.deleted_count }} 项 · 释放 {{ formatBytes(rec.freed_bytes) }}
+                  <span v-if="rec.used_recycle_bin"> · 已移入回收站</span>
+                </div>
+              </div>
+              <button
+                v-if="rec.backup_dir"
+                @click="handleOpenFolder(rec.backup_dir)"
+                class="px-2.5 py-1 rounded-lg border text-[11px] shrink-0 cursor-pointer"
+                :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 bg-white hover:bg-zinc-100'"
+              >
+                查看 .reg 备份
+              </button>
+            </div>
+          </div>
+          <div
+            class="px-5 py-3 border-t flex items-center justify-between text-xs"
+            :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
+          >
+            <button
+              @click="handleOpenBackupsRoot"
+              class="text-blue-500 hover:underline cursor-pointer"
+            >
+              打开全部注册表备份目录
+            </button>
+            <button
+              v-if="cleanHistory.length > 0"
+              @click="handleClearHistory"
+              class="text-red-500 hover:underline cursor-pointer"
+            >
+              清空记录
+            </button>
           </div>
         </div>
       </div>

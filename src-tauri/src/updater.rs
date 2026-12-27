@@ -3,15 +3,25 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tauri::{AppHandle, Emitter};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const REPO_OWNER: &str = "sunshineBoy-code";
 const REPO_NAME: &str = "wispdrop";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -175,10 +185,40 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
     })
 }
 
-pub fn download_and_launch_update(download_url: &str, asset_name: &str) -> Result<String, String> {
+fn fetch_remote_content_length(url: &str) -> u64 {
+    let Ok(out) = Command::new("curl.exe")
+        .args(["-sSIL", "--max-time", "8", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut len = 0u64;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(parsed) = v.trim().parse::<u64>() {
+                    if parsed > 0 {
+                        len = parsed;
+                    }
+                }
+            }
+        }
+    }
+    len
+}
+
+pub fn download_and_launch_update(
+    download_url: &str,
+    asset_name: &str,
+    app_handle: &AppHandle,
+    cancel_flag: &AtomicBool,
+) -> Result<String, String> {
     if !download_url.starts_with("https://") {
         return Err("无效的更新下载地址".into());
     }
+    cancel_flag.store(false, Ordering::SeqCst);
 
     let safe_name: String = asset_name
         .chars()
@@ -192,8 +232,19 @@ pub fn download_and_launch_update(download_url: &str, asset_name: &str) -> Resul
 
     let dest: PathBuf = std::env::temp_dir().join(&filename);
     let dest_str = dest.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&dest);
 
-    let status = Command::new("curl.exe")
+    let total_bytes = fetch_remote_content_length(download_url);
+    let _ = app_handle.emit(
+        "update-download-progress",
+        DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes,
+            percent: 0,
+        },
+    );
+
+    let mut child = Command::new("curl.exe")
         .args([
             "-fSL",
             "--max-time",
@@ -203,11 +254,57 @@ pub fn download_and_launch_update(download_url: &str, asset_name: &str) -> Resul
             download_url,
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .spawn()
         .map_err(|e| format!("启动下载进程失败: {}", e))?;
 
-    if !status.success() || !dest.exists() {
-        return Err("下载新版本安装包失败，建议点击“前往 GitHub 下载”手动获取".into());
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&dest);
+            return Err("已取消下载更新".into());
+        }
+
+        let current_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        let pct = if total_bytes > 0 {
+            ((current_bytes.saturating_mul(100)) / total_bytes).min(99) as u8
+        } else {
+            0
+        };
+        let _ = app_handle.emit(
+            "update-download-progress",
+            DownloadProgress {
+                downloaded_bytes: current_bytes,
+                total_bytes,
+                percent: pct,
+            },
+        );
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() || !dest.exists() {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err("下载新版本安装包失败，建议点击“浏览器下载”手动获取".into());
+                }
+                let final_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(total_bytes);
+                let _ = app_handle.emit(
+                    "update-download-progress",
+                    DownloadProgress {
+                        downloaded_bytes: final_bytes,
+                        total_bytes: final_bytes.max(total_bytes),
+                        percent: 100,
+                    },
+                );
+                break;
+            }
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("监控下载进程失败: {}", e));
+            }
+        }
     }
 
     let verb = to_wide("open");
@@ -223,12 +320,15 @@ pub fn download_and_launch_update(download_url: &str, asset_name: &str) -> Resul
         )
     };
     if (res as isize) <= 32 {
-        return Err(format!("安装包已下载至 {}，但自动启动失败，请手动双击运行", dest_str));
+        return Err(format!(
+            "安装包已下载至 {}，但自动启动失败，请手动双击运行",
+            dest_str
+        ));
     }
 
     // Exit current instance shortly after installer launches so NSIS can cleanly overwrite Wispdrop.exe
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(700));
         std::process::exit(0);
     });
 

@@ -226,19 +226,64 @@ pub fn run_standard_uninstall(
     app: &InstalledApp,
     skip_flag: &AtomicBool,
 ) -> Result<UninstallMonitorResult, String> {
+    run_uninstall_internal(app, skip_flag, false)
+}
+
+pub fn run_quiet_or_standard_uninstall(
+    app: &InstalledApp,
+    skip_flag: &AtomicBool,
+) -> Result<UninstallMonitorResult, String> {
+    run_uninstall_internal(app, skip_flag, true)
+}
+
+fn is_system_command_exe(exe_part: &str) -> bool {
+    let lower = exe_part.to_ascii_lowercase();
+    lower == "msiexec"
+        || lower == "msiexec.exe"
+        || lower.ends_with("\\msiexec.exe")
+        || lower == "rundll32"
+        || lower == "rundll32.exe"
+        || lower.ends_with("\\rundll32.exe")
+        || lower == "cmd"
+        || lower == "cmd.exe"
+        || lower == "powershell"
+        || lower == "powershell.exe"
+}
+
+fn run_uninstall_internal(
+    app: &InstalledApp,
+    skip_flag: &AtomicBool,
+    prefer_quiet: bool,
+) -> Result<UninstallMonitorResult, String> {
     skip_flag.store(false, Ordering::SeqCst);
 
-    let raw_cmd = if !app.uninstall_string.is_empty() {
+    let raw_cmd = if prefer_quiet && !app.quiet_uninstall_string.is_empty() {
+        &app.quiet_uninstall_string
+    } else if !app.uninstall_string.is_empty() {
         &app.uninstall_string
     } else {
         &app.quiet_uninstall_string
     };
     if raw_cmd.trim().is_empty() {
-        return Err("该程序没有可用的卸载命令 (UninstallString)".into());
+        return Err("UNINSTALLER_MISSING:该程序未注册可用的卸载命令 (UninstallString)".into());
     }
 
-    let normalized_cmd = normalize_uninstall_command(raw_cmd, app.is_msi);
+    let mut normalized_cmd = normalize_uninstall_command(raw_cmd, app.is_msi);
+    if prefer_quiet && app.is_msi && !normalized_cmd.to_ascii_lowercase().contains("/q") {
+        normalized_cmd.push_str(" /qn /norestart");
+    }
     let (exe_part, args_part) = split_exe_and_args(&normalized_cmd);
+
+    // Check if the uninstaller binary actually exists on disk (if it has a path separator)
+    if !is_system_command_exe(&exe_part)
+        && (exe_part.contains('\\') || exe_part.contains('/'))
+        && !Path::new(&exe_part).exists()
+    {
+        return Err(format!(
+            "UNINSTALLER_MISSING:未找到官方卸载程序文件：{}",
+            exe_part
+        ));
+    }
 
     // Reconstruct a safely quoted command line for CreateProcessW
     let full_cmdline = if exe_part.contains(' ') && !normalized_cmd.trim_start().starts_with('"') {
@@ -328,6 +373,12 @@ pub fn run_standard_uninstall(
             } else {
                 if !job.is_null() {
                     CloseHandle(job);
+                }
+                if err == 2 || err == 3 {
+                    return Err(format!(
+                        "UNINSTALLER_MISSING:官方卸载程序路径不存在或已损坏：{}",
+                        exe_part
+                    ));
                 }
                 return Err(format!(
                     "启动卸载程序失败 (Win32 错误码 {}): {}",

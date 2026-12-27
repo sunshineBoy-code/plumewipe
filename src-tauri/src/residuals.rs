@@ -574,10 +574,19 @@ pub fn clean_selected_residuals(
         }
     }
 
+    let backup_str = backup_dir_path.map(|p| p.to_string_lossy().to_string());
+    crate::history::append_clean_history(
+        app_name,
+        deleted_count,
+        freed_bytes,
+        use_recycle_bin,
+        backup_str.clone(),
+    );
+
     CleanReport {
         deleted_count,
         freed_bytes,
-        backup_dir: backup_dir_path.map(|p| p.to_string_lossy().to_string()),
+        backup_dir: backup_str,
         scheduled_reboot_paths,
         errors,
     }

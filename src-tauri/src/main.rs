@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod exporter;
 mod force_remove;
+mod history;
 mod icon;
 mod models;
 mod residuals;
@@ -23,6 +25,7 @@ use tauri::{AppHandle, Emitter, State};
 
 struct AppState {
     skip_uninstall_wait: Arc<AtomicBool>,
+    cancel_update_download: Arc<AtomicBool>,
     scan_generation: Arc<AtomicU64>,
 }
 
@@ -136,11 +139,17 @@ fn jump_to_registry(full_registry_path: String) -> Result<(), String> {
 #[tauri::command]
 async fn start_standard_uninstall(
     app: InstalledApp,
+    prefer_quiet: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<UninstallMonitorResult, String> {
     let skip_flag = state.skip_uninstall_wait.clone();
+    let quiet = prefer_quiet.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        uninstaller::run_standard_uninstall(&app, &skip_flag)
+        if quiet {
+            uninstaller::run_quiet_or_standard_uninstall(&app, &skip_flag)
+        } else {
+            uninstaller::run_standard_uninstall(&app, &skip_flag)
+        }
     })
     .await
     .map_err(|e| format!("卸载监控任务异常: {}", e))?
@@ -216,12 +225,54 @@ async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
 async fn download_and_launch_update(
     download_url: String,
     asset_name: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let cancel_flag = state.cancel_update_download.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        updater::download_and_launch_update(&download_url, &asset_name)
+        updater::download_and_launch_update(&download_url, &asset_name, &app_handle, &cancel_flag)
     })
     .await
     .map_err(|e| format!("下载更新任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_update_download(state: State<'_, AppState>) {
+    state.cancel_update_download.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn get_clean_history() -> Vec<history::CleanHistoryRecord> {
+    history::load_clean_history()
+}
+
+#[tauri::command]
+fn clear_clean_history() -> Result<(), String> {
+    history::clear_clean_history()
+}
+
+#[tauri::command]
+fn open_backups_root() -> Result<(), String> {
+    let dir = history::backups_root_dir().ok_or_else(|| "无法获取备份目录路径".to_string())?;
+    uninstaller::open_install_folder(&dir.to_string_lossy())
+}
+
+#[tauri::command]
+fn clear_size_cache() -> Result<(), String> {
+    size_cache::clear_size_cache()
+}
+
+#[tauri::command]
+async fn export_app_list(
+    format: String,
+    apps: Vec<InstalledApp>,
+    uwp_apps: Vec<UwpApp>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        exporter::export_app_list(&format, &apps, &uwp_apps)
+    })
+    .await
+    .map_err(|e| format!("导出清单异常: {}", e))?
 }
 
 #[tauri::command]
@@ -233,6 +284,7 @@ fn main() {
     tauri::Builder::default()
         .manage(AppState {
             skip_uninstall_wait: Arc::new(AtomicBool::new(false)),
+            cancel_update_download: Arc::new(AtomicBool::new(false)),
             scan_generation: Arc::new(AtomicU64::new(0)),
         })
         .invoke_handler(tauri::generate_handler![
@@ -252,6 +304,12 @@ fn main() {
             get_app_version,
             check_for_updates,
             download_and_launch_update,
+            cancel_update_download,
+            get_clean_history,
+            clear_clean_history,
+            open_backups_root,
+            clear_size_cache,
+            export_app_list,
             open_external_url,
         ])
         .run(tauri::generate_context!())

@@ -92,3 +92,21 @@ export interface UpdateInfo {
   asset_name: string | null;
   published_at: string;
 }
+
+export interface DownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+}
+
+export interface CleanHistoryRecord {
+  id: string;
+  timestamp: string;
+  app_name: string;
+  deleted_count: number;
+  freed_bytes: number;
+  used_recycle_bin: boolean;
+  backup_dir: string | null;
+}
+
+export type ThemeMode = "system" | "light" | "dark";
