@@ -5,12 +5,14 @@ mod icon;
 mod models;
 mod residuals;
 mod scanner;
+mod size_cache;
 mod uninstaller;
 mod updater;
 mod uwp;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use models::{
     AppSizeUpdate, CleanReport, CleanTarget, InstalledApp, LockingProcess, ResidualItem,
@@ -42,36 +44,77 @@ async fn get_installed_apps(
     let gen = state.scan_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let gen_counter = state.scan_generation.clone();
 
-    let apps = tauri::async_runtime::spawn_blocking(scanner::scan_installed_apps_fast)
+    let mut apps = tauri::async_runtime::spawn_blocking(scanner::scan_installed_apps_fast)
         .await
         .map_err(|e| format!("扫描线程异常: {}", e))?;
 
-    // Phase 2: asynchronously compute accurate disk sizes in background and stream updates to UI
-    let targets: Vec<(String, String, u64)> = apps
-        .iter()
-        .filter(|a| !a.install_location.is_empty())
-        .map(|a| (a.id.clone(), a.install_location.clone(), a.size_bytes))
-        .collect();
+    // Hydrate from persistent disk size cache when directory mtime is unchanged (0ms accurate sizes!)
+    let existing_cache = size_cache::load_size_cache();
+    let mut uncached_targets: Vec<(String, String, u64, u64)> = Vec::new();
 
+    for app in &mut apps {
+        if app.install_location.is_empty() {
+            continue;
+        }
+        let mtime = size_cache::dir_mtime_secs(&app.install_location);
+        if let Some(cached) = existing_cache.get(&app.id) {
+            if cached.mtime_secs == mtime && mtime > 0 && cached.size_bytes > 0 {
+                app.size_bytes = cached.size_bytes.max(app.size_bytes);
+                continue;
+            }
+        }
+        uncached_targets.push((
+            app.id.clone(),
+            app.install_location.clone(),
+            app.size_bytes,
+            mtime,
+        ));
+    }
+
+    // Phase 2: asynchronously compute real disk sizes ONLY for uncached/changed directories
     tauri::async_runtime::spawn_blocking(move || {
-        targets.into_par_iter().for_each(|(id, loc, initial_size)| {
-            if gen_counter.load(Ordering::Relaxed) != gen {
-                return;
+        let updated_cache: Arc<Mutex<HashMap<String, size_cache::CachedSizeEntry>>> =
+            Arc::new(Mutex::new(existing_cache));
+        let dirty = Arc::new(AtomicBool::new(false));
+
+        uncached_targets
+            .into_par_iter()
+            .for_each(|(id, loc, initial_size, mtime)| {
+                if gen_counter.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                let real_size = scanner::compute_real_app_size(&loc, initial_size);
+                if gen_counter.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                if mtime > 0 && real_size > 0 {
+                    if let Ok(mut guard) = updated_cache.lock() {
+                        guard.insert(
+                            id.clone(),
+                            size_cache::CachedSizeEntry {
+                                mtime_secs: mtime,
+                                size_bytes: real_size,
+                            },
+                        );
+                        dirty.store(true, Ordering::Relaxed);
+                    }
+                }
+                if real_size != initial_size && real_size > 0 {
+                    let _ = app_handle.emit(
+                        "app-size-updated",
+                        AppSizeUpdate {
+                            id,
+                            size_bytes: real_size,
+                        },
+                    );
+                }
+            });
+
+        if dirty.load(Ordering::Relaxed) {
+            if let Ok(guard) = updated_cache.lock() {
+                size_cache::save_size_cache(&guard);
             }
-            let real_size = scanner::compute_real_app_size(&loc, initial_size);
-            if gen_counter.load(Ordering::Relaxed) != gen {
-                return;
-            }
-            if real_size != initial_size && real_size > 0 {
-                let _ = app_handle.emit(
-                    "app-size-updated",
-                    AppSizeUpdate {
-                        id,
-                        size_bytes: real_size,
-                    },
-                );
-            }
-        });
+        }
         if gen_counter.load(Ordering::Relaxed) == gen {
             let _ = app_handle.emit("app-sizes-done", gen);
         }
@@ -132,10 +175,12 @@ async fn clean_residuals(
     app_name: String,
     targets: Vec<CleanTarget>,
     schedule_reboot_on_lock: Option<bool>,
+    use_recycle_bin: Option<bool>,
 ) -> Result<CleanReport, String> {
     let allow_reboot_del = schedule_reboot_on_lock.unwrap_or(true);
+    let recycle = use_recycle_bin.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        residuals::clean_selected_residuals(&app_name, &targets, allow_reboot_del)
+        residuals::clean_selected_residuals(&app_name, &targets, allow_reboot_del, recycle)
     })
     .await
     .map_err(|e| format!("清理任务异常: {}", e))
@@ -249,5 +294,8 @@ mod tests {
 
         let uwp_list = uwp::scan_uwp_apps().unwrap_or_default();
         println!("Scanned {} UWP Store apps", uwp_list.len());
+        for u in uwp_list.iter().take(8) {
+            println!("  UWP: {} ({})", u.name, u.publisher);
+        }
     }
 }
