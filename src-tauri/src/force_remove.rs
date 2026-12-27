@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use jwalk::WalkDir;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA};
@@ -12,6 +15,8 @@ use windows_sys::Win32::System::RestartManager::{
 use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
 use crate::models::LockingProcess;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn to_wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
@@ -165,14 +170,34 @@ pub fn find_locking_processes(paths: &[String]) -> Vec<LockingProcess> {
     }
 }
 
-/// Terminates a locking process by PID (excluding system/current process).
-pub fn terminate_locking_process(pid: u32) -> Result<(), String> {
+/// Stops a Windows service (if provided) and terminates the locking process by PID.
+pub fn terminate_locking_process(pid: u32, service_name: Option<&str>) -> Result<(), String> {
     if pid <= 4 || pid == std::process::id() {
         return Err("安全拦截：不允许结束系统核心进程或当前程序".into());
     }
+
+    if let Some(svc) = service_name {
+        let clean = svc.trim();
+        if !clean.is_empty()
+            && clean
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        {
+            let _ = Command::new("sc.exe")
+                .args(["stop", clean])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            std::thread::sleep(Duration::from_millis(450));
+        }
+    }
+
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if handle.is_null() {
+            // If a service stop already terminated the process, treat as success
+            if service_name.is_some_and(|s| !s.trim().is_empty()) {
+                return Ok(());
+            }
             return Err(format!("无法打开进程 {}（可能权限不足或进程已退出）", pid));
         }
         let ok = TerminateProcess(handle, 1);
