@@ -300,6 +300,20 @@ fn open_external_url(url: String) -> Result<(), String> {
     updater::open_external_url(&url)
 }
 
+#[tauri::command]
+async fn inspect_portable_target(path: String) -> Result<InstalledApp, String> {
+    tauri::async_runtime::spawn_blocking(move || scanner::inspect_portable_target(&path))
+        .await
+        .map_err(|e| format!("解析绿色软件路径异常: {}", e))?
+}
+
+#[tauri::command]
+async fn pick_portable_folder() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(scanner::pick_portable_folder)
+        .await
+        .map_err(|e| format!("打开文件夹选择器异常: {}", e))?
+}
+
 fn acquire_single_instance_or_focus() -> bool {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
@@ -370,6 +384,8 @@ fn main() {
             clear_size_cache,
             export_app_list,
             open_external_url,
+            inspect_portable_target,
+            pick_portable_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Plumewipe");
@@ -414,5 +430,69 @@ mod tests {
         for u in uwp_list.iter().take(8) {
             println!("  UWP: {} ({})", u.name, u.publisher);
         }
+    }
+
+    #[test]
+    fn test_installer_detection_and_silent_args() {
+        let (t_msi, h_msi, can_msi) = uninstaller::detect_installer_profile(
+            "MsiExec.exe /I{12345678-1234-1234-1234-1234567890AB}",
+            "",
+            true,
+            false,
+        );
+        assert_eq!(t_msi, "MSI");
+        assert_eq!(h_msi, "/qn /norestart");
+        assert!(can_msi);
+
+        let (t_inno, h_inno, can_inno) = uninstaller::detect_installer_profile(
+            r#""C:\Program Files\Demo\unins000.exe""#,
+            "",
+            false,
+            true,
+        );
+        assert_eq!(t_inno, "InnoSetup");
+        assert_eq!(h_inno, "/VERYSILENT /NORESTART");
+        assert!(can_inno);
+
+        let (t_sq, h_sq, can_sq) = uninstaller::detect_installer_profile(
+            r#""C:\Users\Demo\AppData\Local\App\Update.exe" --uninstall"#,
+            "",
+            false,
+            false,
+        );
+        assert_eq!(t_sq, "Squirrel");
+        assert_eq!(h_sq, "--uninstall -s");
+        assert!(can_sq);
+
+        let dummy_inno = InstalledApp {
+            id: "test".into(),
+            name: "Demo".into(),
+            version: "1.0".into(),
+            publisher: "Demo".into(),
+            install_date: String::new(),
+            install_location: String::new(),
+            uninstall_string: r#""C:\Program Files\Demo\unins000.exe""#.into(),
+            quiet_uninstall_string: String::new(),
+            display_icon: String::new(),
+            icon_data_url: None,
+            size_bytes: 0,
+            arch: "x64".into(),
+            scope: "Machine".into(),
+            registry_hive: "HKLM".into(),
+            registry_subkey: String::new(),
+            full_registry_path: String::new(),
+            is_msi: false,
+            installer_type: "InnoSetup".into(),
+            silent_args_hint: "/VERYSILENT /NORESTART".into(),
+            can_silent_uninstall: true,
+            is_broken: false,
+            broken_reason: String::new(),
+        };
+        let eff = uninstaller::build_effective_uninstall_command(&dummy_inno, true).unwrap();
+        assert!(eff.contains("/VERYSILENT /NORESTART"));
+
+        // Safety guard: portable target must reject system roots
+        assert!(scanner::inspect_portable_target(r"C:\Windows").is_err());
+        assert!(scanner::inspect_portable_target(r"C:\Program Files").is_err());
     }
 }

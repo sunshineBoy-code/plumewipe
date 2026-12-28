@@ -19,6 +19,16 @@ pub struct InstalledApp {
     pub registry_subkey: String,
     pub full_registry_path: String,
     pub is_msi: bool,
+    #[serde(default)]
+    pub installer_type: String, // "MSI" | "InnoSetup" | "NSIS" | "Squirrel" | "InstallShield" | "Portable" | "Custom"
+    #[serde(default)]
+    pub silent_args_hint: String,
+    #[serde(default)]
+    pub can_silent_uninstall: bool,
+    #[serde(default)]
+    pub is_broken: bool,
+    #[serde(default)]
+    pub broken_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +37,8 @@ pub enum ResidualKind {
     File,
     RegistryKey,
     RegistryValue,
+    WindowsService,
+    ScheduledTask,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

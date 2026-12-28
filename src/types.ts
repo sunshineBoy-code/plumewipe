@@ -16,6 +16,11 @@ export interface InstalledApp {
   registry_subkey: string;
   full_registry_path: string;
   is_msi: boolean;
+  installer_type: string;
+  silent_args_hint: string;
+  can_silent_uninstall: boolean;
+  is_broken: boolean;
+  broken_reason: string;
 }
 
 export interface UwpApp {
@@ -43,7 +48,13 @@ export interface LockingProcess {
   app_type: string;
 }
 
-export type ResidualKind = "Directory" | "File" | "RegistryKey" | "RegistryValue";
+export type ResidualKind =
+  | "Directory"
+  | "File"
+  | "RegistryKey"
+  | "RegistryValue"
+  | "WindowsService"
+  | "ScheduledTask";
 export type ResidualConfidence = "High" | "Medium";
 
 export interface ResidualItem {
@@ -79,7 +90,7 @@ export interface CleanReport {
 
 export type SortField = "name" | "size_bytes" | "install_date" | "publisher";
 export type SortOrder = "asc" | "desc";
-export type ArchFilter = "all" | "user" | "machine" | "large" | "uwp";
+export type ArchFilter = "all" | "user" | "machine" | "large" | "uwp" | "orphan";
 
 export interface UpdateInfo {
   current_version: string;

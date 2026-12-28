@@ -17,6 +17,7 @@ struct RawAppEntry {
     version: String,
     publisher: String,
     install_date: String,
+    raw_install_location: String,
     install_location: String,
     uninstall_string: String,
     quiet_uninstall_string: String,
@@ -28,6 +29,7 @@ struct RawAppEntry {
     registry_subkey: String,
     full_registry_path: String,
     is_msi: bool,
+    has_inno_reg: bool,
 }
 
 /// Phase 1 fast scan: reads 32/64-bit registry views + extracts icons without blocking on deep disk walks.
@@ -114,6 +116,9 @@ pub fn scan_installed_apps_fast() -> Vec<InstalledApp> {
             let windows_installer: u32 = app_key.get_value("WindowsInstaller").unwrap_or(0);
             let is_msi = windows_installer == 1
                 || uninstall_string.to_ascii_lowercase().contains("msiexec");
+            let has_inno_reg = app_key
+                .get_value::<String, _>("Inno Setup: Setup Version")
+                .is_ok();
 
             let registry_subkey = if arch == "x86" && hive_name == "HKLM" {
                 format!(
@@ -138,6 +143,7 @@ pub fn scan_installed_apps_fast() -> Vec<InstalledApp> {
                 version,
                 publisher,
                 install_date,
+                raw_install_location: raw_location,
                 install_location,
                 uninstall_string,
                 quiet_uninstall_string,
@@ -149,6 +155,7 @@ pub fn scan_installed_apps_fast() -> Vec<InstalledApp> {
                 registry_subkey,
                 full_registry_path,
                 is_msi,
+                has_inno_reg,
             });
         }
     }
@@ -160,6 +167,20 @@ pub fn scan_installed_apps_fast() -> Vec<InstalledApp> {
                 &entry.display_icon,
                 &entry.install_location,
                 &entry.uninstall_string,
+            );
+            let (installer_type, silent_args_hint, can_silent_uninstall) =
+                crate::uninstaller::detect_installer_profile(
+                    &entry.uninstall_string,
+                    &entry.quiet_uninstall_string,
+                    entry.is_msi,
+                    entry.has_inno_reg,
+                );
+            let (is_broken, broken_reason) = crate::uninstaller::check_uninstaller_broken(
+                &entry.uninstall_string,
+                &entry.quiet_uninstall_string,
+                &entry.raw_install_location,
+                &entry.install_location,
+                entry.is_msi,
             );
 
             InstalledApp {
@@ -180,6 +201,11 @@ pub fn scan_installed_apps_fast() -> Vec<InstalledApp> {
                 registry_subkey: entry.registry_subkey,
                 full_registry_path: entry.full_registry_path,
                 is_msi: entry.is_msi,
+                installer_type,
+                silent_args_hint,
+                can_silent_uninstall,
+                is_broken,
+                broken_reason,
             }
         })
         .collect();
@@ -417,4 +443,196 @@ pub fn fast_directory_size(path: &Path, max_entries: usize) -> u64 {
         }
     }
     total
+}
+
+/// Resolves a `.lnk` shortcut target path via PowerShell WScript.Shell (fallback-safe).
+fn resolve_lnk_target(lnk_path: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let escaped = lnk_path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; (New-Object -ComObject WScript.Shell).CreateShortcut('{}').TargetPath",
+        escaped
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let target = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !target.is_empty() && Path::new(&target).exists() {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+/// Inspects a dragged/picked portable software directory, `.exe`, or `.lnk` and builds a virtual `InstalledApp`.
+pub fn inspect_portable_target(raw_path: &str) -> Result<InstalledApp, String> {
+    let cleaned_input = trim_trailing_slashes(&expand_env_vars(raw_path));
+    if cleaned_input.is_empty() {
+        return Err("路径为空".into());
+    }
+    let mut target_path = PathBuf::from(&cleaned_input);
+    if !target_path.exists() {
+        return Err(format!("目标路径不存在：{}", cleaned_input));
+    }
+
+    let mut primary_exe = String::new();
+    let mut fallback_name = String::new();
+
+    // If a `.lnk` shortcut was dropped, resolve its real target executable/folder
+    if target_path.is_file() {
+        let ext = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "lnk" {
+            if let Some(stem) = target_path.file_stem().and_then(|s| s.to_str()) {
+                fallback_name = stem.trim().to_string();
+            }
+            if let Some(resolved) = resolve_lnk_target(&target_path) {
+                target_path = PathBuf::from(resolved);
+            } else {
+                return Err("无法解析该快捷方式指向的程序路径".into());
+            }
+        }
+    }
+
+    let target_dir: PathBuf = if target_path.is_file() {
+        primary_exe = target_path.to_string_lossy().to_string();
+        if fallback_name.is_empty() {
+            fallback_name = target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("绿色软件")
+                .trim()
+                .to_string();
+        }
+        target_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| "无法定位该程序所在目录".to_string())?
+    } else {
+        target_path.clone()
+    };
+
+    let dir_str = trim_trailing_slashes(&target_dir.to_string_lossy());
+    if !is_safe_specific_directory(&dir_str) {
+        return Err(format!(
+            "安全拦截：不允许直接清理系统目录或根目录（{}），请拖入具体的绿色软件文件夹",
+            dir_str
+        ));
+    }
+
+    // Find the main executable inside the directory for icon extraction if not already known
+    if primary_exe.is_empty() {
+        let mut best_exe: Option<(PathBuf, u64)> = None;
+        if let Ok(entries) = std::fs::read_dir(&target_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext != "exe" {
+                    continue;
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("unins") || fname.contains("crash") || fname.contains("update") {
+                    continue;
+                }
+                let sz = p.metadata().map(|m| m.len()).unwrap_or(0);
+                if best_exe.as_ref().map_or(true, |(_, bsz)| sz > *bsz) {
+                    best_exe = Some((p, sz));
+                }
+            }
+        }
+        if let Some((exe_p, _)) = best_exe {
+            primary_exe = exe_p.to_string_lossy().to_string();
+        }
+    }
+
+    let app_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if fallback_name.is_empty() {
+                "绿色便携软件".to_string()
+            } else {
+                fallback_name
+            }
+        });
+
+    let size_bytes = fast_directory_size(&target_dir, 100_000);
+    let icon_data_url = extract_app_icon_data_url(&primary_exe, &dir_str, "");
+    let install_date = infer_install_date_from_fs(&dir_str, "", &primary_exe);
+
+    Ok(InstalledApp {
+        id: format!("portable|{}", dir_str.to_ascii_lowercase()),
+        name: app_name,
+        version: String::new(),
+        publisher: "绿色便携软件（手动拖入）".to_string(),
+        install_date,
+        install_location: dir_str.clone(),
+        uninstall_string: String::new(),
+        quiet_uninstall_string: String::new(),
+        display_icon: primary_exe,
+        icon_data_url,
+        size_bytes,
+        arch: "x64".to_string(),
+        scope: "User".to_string(),
+        registry_hive: String::new(),
+        registry_subkey: String::new(),
+        full_registry_path: String::new(),
+        is_msi: false,
+        installer_type: "Portable".to_string(),
+        silent_args_hint: String::new(),
+        can_silent_uninstall: false,
+        is_broken: false,
+        broken_reason: String::new(),
+    })
+}
+
+/// Opens a native Windows folder picker dialog so the user can select a portable software directory.
+pub fn pick_portable_folder() -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '选择要强制清理的绿色便携软件文件夹'
+$dlg.ShowNewFolderButton = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.SelectedPath
+}
+"#;
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法打开文件夹选择器：{}", e))?;
+
+    let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(selected))
+    }
 }

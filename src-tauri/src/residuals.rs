@@ -368,38 +368,40 @@ where
     }
 
     // 4. Original Uninstall Registry Key (if uninstaller failed to remove its own registry entry)
-    let (hkey, hive_full, reg_flag) = if app.registry_hive == "HKLM" {
-        let flag = if app.arch == "x86" {
-            KEY_READ | KEY_WOW64_32KEY
+    if !app.registry_subkey.is_empty() && !app.registry_hive.is_empty() {
+        let (hkey, hive_full, reg_flag) = if app.registry_hive == "HKLM" {
+            let flag = if app.arch == "x86" {
+                KEY_READ | KEY_WOW64_32KEY
+            } else {
+                KEY_READ | KEY_WOW64_64KEY
+            };
+            (HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE", flag)
         } else {
-            KEY_READ | KEY_WOW64_64KEY
+            (HKEY_CURRENT_USER, "HKEY_CURRENT_USER", KEY_READ)
         };
-        (HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE", flag)
-    } else {
-        (HKEY_CURRENT_USER, "HKEY_CURRENT_USER", KEY_READ)
-    };
-    emit(
-        &mut on_progress,
-        50,
-        "正在检查卸载列表注册表项...",
-        &format!(r"{}\{}", hive_full, app.registry_subkey),
-    );
-    // Note: for HKLM x86, registry_subkey already has `SOFTWARE\WOW6432Node\...`, so open with 64-bit view on explicit path
-    if RegKey::predef(hkey)
-        .open_subkey_with_flags(&app.registry_subkey, KEY_READ | KEY_WOW64_64KEY)
-        .is_ok()
-        || RegKey::predef(hkey)
-            .open_subkey_with_flags(&app.registry_subkey, reg_flag)
-            .is_ok()
-    {
-        push_item(
-            ResidualKind::RegistryKey,
-            format!(r"{}\{}", hive_full, app.registry_subkey),
-            None,
-            0,
-            ResidualConfidence::High,
-            "卸载列表注册表项残留",
+        emit(
+            &mut on_progress,
+            50,
+            "正在检查卸载列表注册表项...",
+            &format!(r"{}\{}", hive_full, app.registry_subkey),
         );
+        // Note: for HKLM x86, registry_subkey already has `SOFTWARE\WOW6432Node\...`, so open with 64-bit view on explicit path
+        if RegKey::predef(hkey)
+            .open_subkey_with_flags(&app.registry_subkey, KEY_READ | KEY_WOW64_64KEY)
+            .is_ok()
+            || RegKey::predef(hkey)
+                .open_subkey_with_flags(&app.registry_subkey, reg_flag)
+                .is_ok()
+        {
+            push_item(
+                ResidualKind::RegistryKey,
+                format!(r"{}\{}", hive_full, app.registry_subkey),
+                None,
+                0,
+                ResidualConfidence::High,
+                "卸载列表注册表项残留",
+            );
+        }
     }
 
     // 5. Software Registry Keys (`HKCU\Software`, `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`)
@@ -555,7 +557,110 @@ where
         }
     }
 
-    // Sort: High confidence first, then Directories/Files, then Registry
+    // 7. Windows Background Services (`HKLM\SYSTEM\CurrentControlSet\Services`)
+    emit(
+        &mut on_progress,
+        92,
+        "正在扫描 Windows 后台服务残留...",
+        r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services",
+    );
+    if let Ok(services_key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+        r"SYSTEM\CurrentControlSet\Services",
+        KEY_READ | KEY_WOW64_64KEY,
+    ) {
+        let loc_with_slash = profile
+            .install_location_lower
+            .as_deref()
+            .map(|l| format!(r"{}\", l));
+
+        for svc_name in services_key.enum_keys().flatten() {
+            let Ok(svc_key) = services_key.open_subkey_with_flags(&svc_name, KEY_READ | KEY_WOW64_64KEY) else {
+                continue;
+            };
+            // Skip kernel/filesystem drivers (Type 1 = KernelDriver, 2 = FileSystemDriver)
+            let svc_type: u32 = svc_key.get_value("Type").unwrap_or(0);
+            if svc_type == 1 || svc_type == 2 {
+                continue;
+            }
+            let raw_img: String = svc_key.get_value("ImagePath").unwrap_or_default();
+            if raw_img.trim().is_empty() {
+                continue;
+            }
+            let img_expanded = expand_env_vars(&raw_img).to_ascii_lowercase();
+            let is_system_binary = img_expanded.contains(r"\windows\system32\")
+                || img_expanded.contains(r"\windows\syswow64\")
+                || img_expanded.starts_with(r"system32\")
+                || img_expanded.starts_with(r"\systemroot\")
+                || img_expanded.contains("svchost.exe");
+
+            let matched_by_loc = loc_with_slash
+                .as_deref()
+                .is_some_and(|loc| img_expanded.contains(loc));
+
+            let matched_conf = if matched_by_loc {
+                Some(ResidualConfidence::High)
+            } else if !is_system_binary {
+                let display_name: String = svc_key.get_value("DisplayName").unwrap_or_default();
+                let name_hit = match_name_confidence(&svc_name, &profile, false)
+                    == Some(ResidualConfidence::High);
+                let disp_hit = !display_name.is_empty()
+                    && !display_name.starts_with('@')
+                    && match_name_confidence(&display_name, &profile, false)
+                        == Some(ResidualConfidence::High);
+                if name_hit || disp_hit {
+                    Some(ResidualConfidence::Medium)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(conf) = matched_conf {
+                let start_mode: u32 = svc_key.get_value("Start").unwrap_or(3);
+                let start_label = match start_mode {
+                    2 => "自动启动",
+                    3 => "手动启动",
+                    4 => "已禁用",
+                    _ => "后台服务",
+                };
+                push_item(
+                    ResidualKind::WindowsService,
+                    format!(r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{}", svc_name),
+                    Some(svc_name),
+                    0,
+                    conf,
+                    &format!("Windows 后台服务残留 ({})", start_label),
+                );
+            }
+        }
+    }
+
+    // 8. Windows Scheduled Tasks (`C:\Windows\System32\Tasks`)
+    emit(
+        &mut on_progress,
+        96,
+        "正在扫描系统计划任务残留...",
+        r"C:\Windows\System32\Tasks",
+    );
+    let tasks_root = std::env::var("SystemRoot")
+        .map(|sr| PathBuf::from(sr).join("System32").join("Tasks"))
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\Tasks"));
+    if tasks_root.is_dir() {
+        let loc_with_slash = profile
+            .install_location_lower
+            .as_deref()
+            .map(|l| format!(r"{}\", l));
+        scan_scheduled_tasks_dir(
+            &tasks_root,
+            &tasks_root,
+            &profile,
+            loc_with_slash.as_deref(),
+            &mut push_item,
+        );
+    }
+
+    // Sort: High confidence first, then Directories/Files, then Services/Tasks, then Registry
     items.sort_by(|a, b| {
         let conf_ord = (a.confidence == ResidualConfidence::Medium)
             .cmp(&(b.confidence == ResidualConfidence::Medium));
@@ -565,6 +670,104 @@ where
     emit(&mut on_progress, 100, "残留扫描完成", "");
 
     items
+}
+
+fn read_task_xml_text(path: &Path) -> Option<String> {
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 128 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let mut u16s = Vec::with_capacity((bytes.len() - 2) / 2);
+        for chunk in bytes[2..].chunks_exact(2) {
+            u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Some(String::from_utf16_lossy(&u16s))
+    } else {
+        Some(String::from_utf8_lossy(&bytes).to_string())
+    }
+}
+
+fn scan_scheduled_tasks_dir<F>(
+    root: &Path,
+    dir: &Path,
+    profile: &MatchProfile,
+    loc_with_slash: Option<&str>,
+    push_item: &mut F,
+) where
+    F: FnMut(ResidualKind, String, Option<String>, u64, ResidualConfidence, &str),
+{
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('/', "\\");
+        let rel_lower = rel_str.to_ascii_lowercase();
+
+        // Never scan built-in Microsoft Windows/Office system task folders
+        if rel_lower == "microsoft\\windows"
+            || rel_lower.starts_with("microsoft\\windows\\")
+            || rel_lower == "microsoft\\office"
+            || rel_lower.starts_with("microsoft\\office\\")
+        {
+            continue;
+        }
+
+        if path.is_dir() {
+            scan_scheduled_tasks_dir(root, &path, profile, loc_with_slash, push_item);
+            continue;
+        }
+
+        let task_name_full = format!(r"\{}", rel_str);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+
+        let mut matched_conf: Option<ResidualConfidence> = None;
+
+        // 1. Check XML command content against app's InstallLocation (High confidence)
+        if let Some(loc) = loc_with_slash {
+            if let Some(xml) = read_task_xml_text(&path) {
+                if xml.to_ascii_lowercase().contains(loc) {
+                    matched_conf = Some(ResidualConfidence::High);
+                }
+            }
+        }
+
+        // 2. Fallback: match task name or parent folder name outside `\Microsoft\`
+        if matched_conf.is_none() && !rel_lower.starts_with("microsoft\\") {
+            let parent_name = rel
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let file_hit = match_name_confidence(file_name, profile, false)
+                == Some(ResidualConfidence::High);
+            let folder_hit = !parent_name.is_empty()
+                && match_name_confidence(parent_name, profile, false)
+                    == Some(ResidualConfidence::High);
+            if file_hit || folder_hit {
+                matched_conf = Some(ResidualConfidence::Medium);
+            }
+        }
+
+        if let Some(conf) = matched_conf {
+            push_item(
+                ResidualKind::ScheduledTask,
+                task_name_full,
+                Some(path.to_string_lossy().to_string()),
+                0,
+                conf,
+                "系统计划任务残留",
+            );
+        }
+    }
 }
 
 fn collect_shortcut_dirs() -> Vec<(PathBuf, &'static str)> {
@@ -689,7 +892,7 @@ pub fn clean_selected_residuals(
     let has_registry_targets = targets.iter().any(|t| {
         matches!(
             t.kind,
-            ResidualKind::RegistryKey | ResidualKind::RegistryValue
+            ResidualKind::RegistryKey | ResidualKind::RegistryValue | ResidualKind::WindowsService
         )
     });
 
@@ -809,6 +1012,43 @@ pub fn clean_selected_residuals(
                     )),
                 }
             }
+            ResidualKind::WindowsService => {
+                let svc_name = target
+                    .value_name
+                    .as_deref()
+                    .or_else(|| target.path.rsplit('\\').next())
+                    .unwrap_or("")
+                    .trim();
+                if svc_name.is_empty()
+                    || !svc_name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+                {
+                    errors.push(format!("安全拦截：无效的 Windows 服务名 {}", target.path));
+                    continue;
+                }
+                if let Some(bdir) = &backup_dir_path {
+                    let reg_file = bdir.join(format!("backup_svc_{}.reg", idx + 1));
+                    let _ = export_registry_backup(&target.path, &reg_file);
+                }
+                match stop_and_delete_windows_service(svc_name) {
+                    Ok(_) => deleted_count += 1,
+                    Err(e) => errors.push(format!("删除 Windows 服务失败 {} ({})", svc_name, e)),
+                }
+            }
+            ResidualKind::ScheduledTask => {
+                let task_name = target.path.trim();
+                if task_name.is_empty()
+                    || task_name.to_ascii_lowercase().starts_with(r"\microsoft\windows\")
+                {
+                    errors.push(format!("安全拦截：拒绝删除系统内置计划任务 {}", task_name));
+                    continue;
+                }
+                match delete_scheduled_task(task_name) {
+                    Ok(_) => deleted_count += 1,
+                    Err(e) => errors.push(format!("删除计划任务失败 {} ({})", task_name, e)),
+                }
+            }
         }
     }
 
@@ -895,6 +1135,56 @@ fn export_registry_backup(full_key: &str, out_file: &Path) -> Result<(), ()> {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     Ok(())
+}
+
+fn stop_and_delete_windows_service(svc_name: &str) -> Result<(), String> {
+    let _ = Command::new("sc.exe")
+        .args(["stop", svc_name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    std::thread::sleep(Duration::from_millis(350));
+
+    let out = Command::new("sc.exe")
+        .args(["delete", svc_name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用 sc.exe: {}", e))?;
+
+    if out.status.success() {
+        return Ok(());
+    }
+    let code = out.status.code().unwrap_or(-1);
+    // 1060 = service does not exist (already removed)
+    if code == 1060 {
+        return Ok(());
+    }
+    if code == 5 {
+        return Err("权限不足，请以管理员身份运行".into());
+    }
+    Err(format!("sc.exe 返回错误码 {}", code))
+}
+
+fn delete_scheduled_task(task_name: &str) -> Result<(), String> {
+    let out = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", task_name, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用 schtasks.exe: {}", e))?;
+
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let msg = if !stderr.is_empty() { stderr } else { stdout };
+    if msg.to_ascii_lowercase().contains("cannot find") || msg.contains("找不到") {
+        return Ok(());
+    }
+    Err(if msg.is_empty() {
+        "权限不足或任务受系统保护，请以管理员身份运行".into()
+    } else {
+        msg
+    })
 }
 
 fn split_hive_and_subkey(full_path: &str) -> Result<(HKEY, &str), String> {

@@ -194,7 +194,7 @@ pub fn normalize_uninstall_command(raw: &str, is_msi: bool) -> String {
 }
 
 /// Splits a raw Windows command line into `(exe_path, args)` handling unquoted paths with spaces
-fn split_exe_and_args(cmd: &str) -> (String, String) {
+pub fn split_exe_and_args(cmd: &str) -> (String, String) {
     let trimmed = cmd.trim();
     if let Some(rest) = trimmed.strip_prefix('"') {
         if let Some(end_q) = rest.find('"') {
@@ -220,6 +220,211 @@ fn split_exe_and_args(cmd: &str) -> (String, String) {
     } else {
         (trimmed.to_string(), String::new())
     }
+}
+
+/// Inspects the first 128 KB and last 128 KB of an uninstaller binary for NSIS / Inno Setup markers.
+fn peek_exe_installer_signature(exe_path: &str) -> Option<&'static str> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let p = Path::new(exe_path);
+    let mut file = std::fs::File::open(p).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 || len > 32 * 1024 * 1024 {
+        return None;
+    }
+
+    const CHUNK: usize = 128 * 1024;
+    let mut buf = Vec::with_capacity(CHUNK * 2);
+
+    let head_len = (len as usize).min(CHUNK);
+    let mut head = vec![0u8; head_len];
+    if file.read_exact(&mut head).is_ok() {
+        buf.extend_from_slice(&head);
+    }
+
+    if len as usize > CHUNK {
+        let tail_start = len.saturating_sub(CHUNK as u64);
+        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let mut tail = Vec::with_capacity(CHUNK);
+            if file.read_to_end(&mut tail).is_ok() {
+                buf.extend_from_slice(&tail);
+            }
+        }
+    }
+
+    let contains_bytes = |haystack: &[u8], needle: &[u8]| -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    };
+
+    if contains_bytes(&buf, b"Inno Setup") || contains_bytes(&buf, b"InnoSetupLdrWindow") {
+        return Some("InnoSetup");
+    }
+    if contains_bytes(&buf, b"NullsoftInst")
+        || contains_bytes(&buf, b"Nullsoft.NSIS")
+        || contains_bytes(&buf, b"NSIS Error")
+    {
+        return Some("NSIS");
+    }
+
+    None
+}
+
+/// Detects installer technology, recommended silent arguments, and whether unattended silent uninstall is supported.
+pub fn detect_installer_profile(
+    uninstall_str: &str,
+    quiet_str: &str,
+    is_msi: bool,
+    has_inno_reg: bool,
+) -> (String, String, bool) {
+    let raw_cmd = if !uninstall_str.is_empty() {
+        uninstall_str
+    } else {
+        quiet_str
+    };
+    let expanded = expand_env_vars(raw_cmd.trim());
+    let lower = expanded.to_ascii_lowercase();
+    let (exe_part, _) = split_exe_and_args(&expanded);
+    let exe_lower = exe_part.to_ascii_lowercase();
+
+    let installer_type = if is_msi || lower.contains("msiexec") {
+        "MSI".to_string()
+    } else if has_inno_reg
+        || exe_lower.ends_with("\\unins000.exe")
+        || exe_lower.ends_with("\\unins001.exe")
+        || exe_lower.ends_with("\\unins002.exe")
+        || exe_lower == "unins000.exe"
+    {
+        "InnoSetup".to_string()
+    } else if exe_lower.ends_with("\\update.exe") && lower.contains("--uninstall") {
+        "Squirrel".to_string()
+    } else if lower.contains("installshield")
+        || lower.contains("isuninst")
+        || lower.contains("installshield installation information")
+    {
+        "InstallShield".to_string()
+    } else if !is_system_command_exe(&exe_part)
+        && (exe_part.contains('\\') || exe_part.contains('/'))
+        && Path::new(&exe_part).is_file()
+    {
+        match peek_exe_installer_signature(&exe_part) {
+            Some(sig) => sig.to_string(),
+            None => {
+                if exe_lower.contains("nsis") {
+                    "NSIS".to_string()
+                } else {
+                    "Custom".to_string()
+                }
+            }
+        }
+    } else {
+        "Custom".to_string()
+    };
+
+    let has_quiet_reg = !quiet_str.trim().is_empty();
+    let (silent_hint, can_silent) = match installer_type.as_str() {
+        "MSI" => ("/qn /norestart".to_string(), true),
+        "InnoSetup" => ("/VERYSILENT /NORESTART".to_string(), true),
+        "NSIS" => ("/S".to_string(), true),
+        "Squirrel" => ("--uninstall -s".to_string(), true),
+        "InstallShield" => {
+            if has_quiet_reg {
+                ("自带静默参数".to_string(), true)
+            } else {
+                (String::new(), false)
+            }
+        }
+        _ => {
+            if has_quiet_reg {
+                ("自带静默参数".to_string(), true)
+            } else {
+                (String::new(), false)
+            }
+        }
+    };
+
+    (installer_type, silent_hint, can_silent)
+}
+
+/// Checks whether an app's uninstaller binary or install directory is missing/broken (orphaned entry).
+pub fn check_uninstaller_broken(
+    uninstall_str: &str,
+    quiet_str: &str,
+    raw_install_loc: &str,
+    resolved_install_loc: &str,
+    is_msi: bool,
+) -> (bool, String) {
+    let raw_cmd = if !uninstall_str.is_empty() {
+        uninstall_str
+    } else {
+        quiet_str
+    };
+    let normalized = normalize_uninstall_command(raw_cmd, is_msi);
+    let (exe_part, _) = split_exe_and_args(&normalized);
+
+    let uninstaller_missing = !exe_part.is_empty()
+        && !is_system_command_exe(&exe_part)
+        && (exe_part.contains('\\') || exe_part.contains('/'))
+        && !Path::new(&exe_part).exists();
+
+    let raw_loc_expanded = expand_env_vars(raw_install_loc.trim().trim_matches('"'));
+    let raw_loc_missing = !raw_loc_expanded.is_empty()
+        && raw_loc_expanded.len() >= 4
+        && (raw_loc_expanded.contains('\\') || raw_loc_expanded.contains('/'))
+        && !Path::new(&raw_loc_expanded).exists();
+
+    if uninstaller_missing && (raw_loc_missing || resolved_install_loc.is_empty()) {
+        (true, "安装目录与卸载程序均已丢失".to_string())
+    } else if uninstaller_missing {
+        (true, "官方卸载程序文件已丢失".to_string())
+    } else if raw_loc_missing && resolved_install_loc.is_empty() && !is_msi {
+        (true, "注册的安装目录已不存在".to_string())
+    } else {
+        (false, String::new())
+    }
+}
+
+/// Builds the final uninstall command line, automatically appending silent flags when `prefer_quiet` is true.
+pub fn build_effective_uninstall_command(app: &InstalledApp, prefer_quiet: bool) -> Result<String, String> {
+    let raw_cmd = if prefer_quiet && !app.quiet_uninstall_string.is_empty() {
+        &app.quiet_uninstall_string
+    } else if !app.uninstall_string.is_empty() {
+        &app.uninstall_string
+    } else {
+        &app.quiet_uninstall_string
+    };
+    if raw_cmd.trim().is_empty() {
+        return Err("UNINSTALLER_MISSING:该程序未注册可用的卸载命令 (UninstallString)".into());
+    }
+
+    let mut cmd = normalize_uninstall_command(raw_cmd, app.is_msi);
+    if prefer_quiet && app.quiet_uninstall_string.is_empty() {
+        let lower = cmd.to_ascii_lowercase();
+        match app.installer_type.as_str() {
+            "MSI" => {
+                if !lower.contains("/q") {
+                    cmd.push_str(" /qn /norestart");
+                }
+            }
+            "InnoSetup" => {
+                if !lower.contains("/verysilent") && !lower.contains("/silent") {
+                    cmd.push_str(" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES");
+                }
+            }
+            "NSIS" => {
+                if !cmd.contains(" /S") && !cmd.ends_with("/S") {
+                    cmd.push_str(" /S");
+                }
+            }
+            "Squirrel" => {
+                if !lower.contains(" -s") && !lower.ends_with("-s") {
+                    cmd.push_str(" -s");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(cmd)
 }
 
 pub fn preflight_check_uninstaller(app: &InstalledApp) -> Result<(), String> {
@@ -277,21 +482,7 @@ fn run_uninstall_internal(
 ) -> Result<UninstallMonitorResult, String> {
     skip_flag.store(false, Ordering::SeqCst);
 
-    let raw_cmd = if prefer_quiet && !app.quiet_uninstall_string.is_empty() {
-        &app.quiet_uninstall_string
-    } else if !app.uninstall_string.is_empty() {
-        &app.uninstall_string
-    } else {
-        &app.quiet_uninstall_string
-    };
-    if raw_cmd.trim().is_empty() {
-        return Err("UNINSTALLER_MISSING:该程序未注册可用的卸载命令 (UninstallString)".into());
-    }
-
-    let mut normalized_cmd = normalize_uninstall_command(raw_cmd, app.is_msi);
-    if prefer_quiet && app.is_msi && !normalized_cmd.to_ascii_lowercase().contains("/q") {
-        normalized_cmd.push_str(" /qn /norestart");
-    }
+    let normalized_cmd = build_effective_uninstall_command(app, prefer_quiet)?;
     let (exe_part, args_part) = split_exe_and_args(&normalized_cmd);
 
     // Check if the uninstaller binary actually exists on disk (if it has a path separator)

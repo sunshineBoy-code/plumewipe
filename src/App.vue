@@ -13,6 +13,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Cpu,
   Database,
@@ -22,6 +23,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   History,
   Layers,
@@ -33,6 +35,7 @@ import {
   Package,
   RefreshCw,
   Search,
+  Server,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -41,6 +44,8 @@ import {
   Square,
   Sun,
   Trash2,
+  Unlink,
+  Upload,
   User,
   Users,
   X,
@@ -121,9 +126,119 @@ let previewReqToken = 0;
 const previewFileItems = computed(() =>
   previewResiduals.value.filter((i) => i.kind === "Directory" || i.kind === "File")
 );
+const previewServiceItems = computed(() =>
+  previewResiduals.value.filter((i) => i.kind === "WindowsService")
+);
+const previewTaskItems = computed(() =>
+  previewResiduals.value.filter((i) => i.kind === "ScheduledTask")
+);
 const previewRegItems = computed(() =>
   previewResiduals.value.filter((i) => i.kind === "RegistryKey" || i.kind === "RegistryValue")
 );
+
+// Portable (drag-and-drop / folder-picked) apps & drag overlay state
+const portableApps = ref<InstalledApp[]>([]);
+const isDraggingFile = ref(false);
+const pickingPortable = ref(false);
+
+// Silent uninstall options (single & bulk queue confirmation)
+const preferQuietSingle = ref(false);
+const bulkConfirmOpen = ref(false);
+const bulkPreferQuiet = ref(true);
+
+function installerLabel(t: string): string {
+  switch (t) {
+    case "MSI":
+      return "MSI";
+    case "InnoSetup":
+      return "Inno Setup";
+    case "NSIS":
+      return "NSIS";
+    case "Squirrel":
+      return "Squirrel";
+    case "InstallShield":
+      return "InstallShield";
+    case "Portable":
+      return "绿色便携";
+    default:
+      return "自定义安装器";
+  }
+}
+
+function installerBadgeClass(t: string): string {
+  switch (t) {
+    case "MSI":
+      return isDark.value
+        ? "bg-teal-500/15 text-teal-300 border-teal-500/30"
+        : "bg-teal-50 text-teal-700 border-teal-200";
+    case "InnoSetup":
+      return isDark.value
+        ? "bg-purple-500/15 text-purple-300 border-purple-500/30"
+        : "bg-purple-50 text-purple-700 border-purple-200";
+    case "NSIS":
+      return isDark.value
+        ? "bg-blue-500/15 text-blue-300 border-blue-500/30"
+        : "bg-blue-50 text-blue-700 border-blue-200";
+    case "Squirrel":
+      return isDark.value
+        ? "bg-indigo-500/15 text-indigo-300 border-indigo-500/30"
+        : "bg-indigo-50 text-indigo-700 border-indigo-200";
+    case "Portable":
+      return isDark.value
+        ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+        : "bg-sky-50 text-sky-700 border-sky-200";
+    default:
+      return isDark.value
+        ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+        : "bg-amber-50 text-amber-700 border-amber-200";
+  }
+}
+
+async function handleDroppedPaths(paths: string[]) {
+  if (!paths || paths.length === 0) return;
+  let added: InstalledApp | null = null;
+  for (const p of paths) {
+    try {
+      const app = await invoke<InstalledApp>("inspect_portable_target", { path: p });
+      const idx = portableApps.value.findIndex((x) => x.id === app.id);
+      if (idx >= 0) {
+        portableApps.value[idx] = app;
+      } else {
+        portableApps.value.unshift(app);
+      }
+      added = app;
+    } catch (e) {
+      showToast(String(e));
+    }
+  }
+  if (added) {
+    archFilter.value = "orphan";
+    selectedAppId.value = added.id;
+    showToast(`已识别绿色软件「${added.name}」，右侧可预览关联路径或强制清理`);
+  }
+}
+
+async function handlePickPortableFolder() {
+  if (pickingPortable.value) return;
+  pickingPortable.value = true;
+  try {
+    const folder = await invoke<string | null>("pick_portable_folder");
+    if (folder) {
+      await handleDroppedPaths([folder]);
+    }
+  } catch (e) {
+    showToast(String(e));
+  } finally {
+    pickingPortable.value = false;
+  }
+}
+
+function removePortableFromList(id: string) {
+  portableApps.value = portableApps.value.filter((p) => p.id !== id);
+  if (selectedAppId.value === id) {
+    selectedAppId.value = filteredApps.value[0]?.id ?? null;
+  }
+}
 
 async function copyText(text: string, label = "内容") {
   if (!text) return;
@@ -178,6 +293,7 @@ let unlistenSizeUpdated: UnlistenFn | null = null;
 let unlistenSizesDone: UnlistenFn | null = null;
 let unlistenDownloadProgress: UnlistenFn | null = null;
 let unlistenScanProgress: UnlistenFn | null = null;
+let unlistenDragDrop: UnlistenFn | null = null;
 
 // Bulk multi-select uninstall state
 const bulkMode = ref(false);
@@ -423,6 +539,7 @@ async function executeBulkUninstall() {
   const targets = [...bulkSelectedApps.value];
   if (targets.length === 0) return;
 
+  bulkConfirmOpen.value = false;
   bulkAbortRequested.value = false;
   bulkProgress.value = {
     active: true,
@@ -443,7 +560,7 @@ async function executeBulkUninstall() {
     try {
       await invoke<UninstallMonitorResult>("start_standard_uninstall", {
         app,
-        preferQuiet: true,
+        preferQuiet: bulkPreferQuiet.value,
       });
     } catch {
       // Continue remaining apps even if one uninstaller fails or is missing
@@ -599,12 +716,21 @@ const categoryCounts = computed(() => {
   let user = 0;
   let machine = 0;
   let large = 0;
+  let broken = 0;
   for (const a of apps.value) {
     if (a.scope === "User") user++;
     else machine++;
     if (a.size_bytes >= LARGE_THRESHOLD) large++;
+    if (a.is_broken) broken++;
   }
-  return { all, user, machine, large, uwp: uwpApps.value.length };
+  return {
+    all,
+    user,
+    machine,
+    large,
+    uwp: uwpApps.value.length,
+    orphan: broken + portableApps.value.length,
+  };
 });
 
 const filteredUwpApps = computed(() => {
@@ -635,7 +761,12 @@ const filteredApps = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
   const filter = archFilter.value;
 
-  const list = apps.value.filter((app) => {
+  const sourceList =
+    filter === "orphan"
+      ? [...portableApps.value, ...apps.value.filter((a) => a.is_broken)]
+      : apps.value;
+
+  const list = sourceList.filter((app) => {
     if (filter === "user" && app.scope !== "User") return false;
     if (filter === "machine" && app.scope !== "Machine") return false;
     if (filter === "large" && app.size_bytes < LARGE_THRESHOLD) return false;
@@ -653,6 +784,12 @@ const filteredApps = computed(() => {
   const dir = sortOrder.value === "asc" ? 1 : -1;
 
   return [...list].sort((a, b) => {
+    // Keep manually dragged portable apps pinned at top of orphan view
+    if (filter === "orphan") {
+      const aPort = a.installer_type === "Portable" ? 0 : 1;
+      const bPort = b.installer_type === "Portable" ? 0 : 1;
+      if (aPort !== bPort) return aPort - bPort;
+    }
     if (field === "size_bytes") {
       return (a.size_bytes - b.size_bytes) * dir;
     }
@@ -671,6 +808,7 @@ const filteredApps = computed(() => {
 const selectedApp = computed(
   () =>
     filteredApps.value.find((a) => a.id === selectedAppId.value) ??
+    portableApps.value.find((a) => a.id === selectedAppId.value) ??
     apps.value.find((a) => a.id === selectedAppId.value) ??
     null
 );
@@ -680,7 +818,9 @@ watch(
   () => selectedApp.value?.id,
   async (newId) => {
     const token = ++previewReqToken;
-    const app = apps.value.find((a) => a.id === newId);
+    const app =
+      portableApps.value.find((a) => a.id === newId) ??
+      apps.value.find((a) => a.id === newId);
     if (!app) {
       previewResiduals.value = [];
       previewLoading.value = false;
@@ -711,11 +851,17 @@ const totalSizeBytes = computed(() =>
 
 const residualStats = computed(() => {
   let fileCount = 0;
+  let serviceCount = 0;
+  let taskCount = 0;
   let regCount = 0;
   let selectedBytes = 0;
   for (const item of residuals.value) {
     if (item.kind === "Directory" || item.kind === "File") {
       fileCount++;
+    } else if (item.kind === "WindowsService") {
+      serviceCount++;
+    } else if (item.kind === "ScheduledTask") {
+      taskCount++;
     } else {
       regCount++;
     }
@@ -725,6 +871,8 @@ const residualStats = computed(() => {
   }
   return {
     fileCount,
+    serviceCount,
+    taskCount,
     regCount,
     selectedCount: selectedResidualIds.value.size,
     selectedBytes,
@@ -873,10 +1021,15 @@ async function handleCopyUninstallCmd(app: InstalledApp) {
 }
 
 function openUninstallConfirm(app: InstalledApp) {
+  if (app.installer_type === "Portable") {
+    openForceRemove(app);
+    return;
+  }
   closeContextMenu();
   selectedAppId.value = app.id;
   activeApp.value = app;
   isForceMode.value = false;
+  preferQuietSingle.value = false;
   uninstallerMissingMsg.value = null;
   residuals.value = [];
   lockingProcesses.value = [];
@@ -937,7 +1090,7 @@ async function executeUninstallAndScan() {
   try {
     const res = await invoke<UninstallMonitorResult>("start_standard_uninstall", {
       app,
-      preferQuiet: false,
+      preferQuiet: preferQuietSingle.value,
     });
     monitorInfo.value = res.message;
     await runResidualScanOnly(app);
@@ -1112,6 +1265,9 @@ async function executeCleanResiduals() {
     });
     cleanReport.value = report;
     modalStage.value = "report";
+    if (app.installer_type === "Portable" && report.deleted_count > 0) {
+      portableApps.value = portableApps.value.filter((p) => p.id !== app.id);
+    }
     await loadApps();
   } catch (e) {
     modalStage.value = "results";
@@ -1203,6 +1359,16 @@ onMounted(async () => {
   unlistenScanProgress = await listen<ScanProgress>("residual-scan-progress", (event) => {
     scanProgress.value = event.payload;
   });
+  unlistenDragDrop = await appWindow.onDragDropEvent((event) => {
+    if (event.payload.type === "over" || event.payload.type === "enter") {
+      isDraggingFile.value = true;
+    } else if (event.payload.type === "drop") {
+      isDraggingFile.value = false;
+      handleDroppedPaths(event.payload.paths);
+    } else {
+      isDraggingFile.value = false;
+    }
+  });
 
   loadApps();
   loadUwpApps();
@@ -1224,6 +1390,7 @@ onBeforeUnmount(() => {
   if (unlistenSizesDone) unlistenSizesDone();
   if (unlistenDownloadProgress) unlistenDownloadProgress();
   if (unlistenScanProgress) unlistenScanProgress();
+  if (unlistenDragDrop) unlistenDragDrop();
   window.removeEventListener("click", closeContextMenu);
   window.removeEventListener("keydown", handleGlobalKeydown);
 });
@@ -1289,6 +1456,7 @@ onBeforeUnmount(() => {
               { key: 'machine', label: '所有用户', count: categoryCounts.machine, icon: Users },
               { key: 'large', label: '大型应用', count: categoryCounts.large, icon: HardDrive },
               { key: 'uwp', label: '商店应用', count: categoryCounts.uwp, icon: ShoppingBag },
+              { key: 'orphan', label: '孤立与绿色', count: categoryCounts.orphan, icon: Unlink },
             ] as const"
             :key="nav.key"
             @click="archFilter = nav.key"
@@ -1901,13 +2069,56 @@ onBeforeUnmount(() => {
         </aside>
       </div>
 
-      <!-- Classic Win32 Desktop Apps Split View -->
+      <!-- Classic Win32 Desktop Apps & Orphan/Portable Split View -->
       <div v-else class="flex-1 flex min-h-0">
         <!-- CENTER: Clean macOS App List -->
         <section
           class="flex-1 overflow-y-auto px-3 py-2.5 transition-colors relative"
           :class="isDark ? 'bg-[#1C1C20]' : 'bg-white'"
         >
+          <!-- Drag & Drop Zone for Portable / Green Software (shown in 'orphan' view) -->
+          <div
+            v-if="archFilter === 'orphan'"
+            class="mb-3 rounded-2xl border-2 border-dashed p-5 text-center transition-all"
+            :class="
+              isDraggingFile
+                ? isDark
+                  ? 'border-blue-400 bg-blue-500/15'
+                  : 'border-blue-500 bg-blue-50'
+                : isDark
+                  ? 'border-zinc-700/90 bg-zinc-900/50 hover:border-blue-500/50'
+                  : 'border-blue-200 bg-blue-50/45 hover:border-blue-400/70'
+            "
+          >
+            <div class="flex flex-col items-center gap-2">
+              <div
+                class="w-10 h-10 rounded-xl flex items-center justify-center"
+                :class="isDark ? 'bg-blue-500/15 text-blue-400' : 'bg-blue-100/80 text-blue-600'"
+              >
+                <FolderPlus class="w-5 h-5" />
+              </div>
+              <div class="text-[13px] font-semibold">
+                将绿色便携软件文件夹、主程序 (.exe) 或快捷方式拖入此处
+              </div>
+              <div class="text-[11.5px] opacity-65 max-w-md">
+                无需注册表卸载入口 · 自动反向追踪 AppData 配置、注册表键值、桌面快捷方式、后台服务与计划任务
+              </div>
+              <button
+                @click="handlePickPortableFolder"
+                :disabled="pickingPortable"
+                class="mt-1 px-3.5 py-1.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                :class="
+                  isDark
+                    ? 'bg-zinc-800 border-zinc-700 text-zinc-200 hover:bg-zinc-700'
+                    : 'bg-white border-zinc-200/90 text-zinc-700 hover:bg-zinc-50 shadow-xs'
+                "
+              >
+                <FolderOpen class="w-3.5 h-3.5 text-blue-500" />
+                <span>{{ pickingPortable ? "正在打开选择器..." : "浏览选择文件夹..." }}</span>
+              </button>
+            </div>
+          </div>
+
           <div
             v-if="loading && apps.length === 0"
             class="h-full flex flex-col items-center justify-center gap-3 opacity-70"
@@ -1918,10 +2129,17 @@ onBeforeUnmount(() => {
 
           <div
             v-else-if="filteredApps.length === 0"
-            class="h-full flex flex-col items-center justify-center gap-2 opacity-50"
+            class="py-16 flex flex-col items-center justify-center gap-2 opacity-50"
           >
-            <Package class="w-9 h-9" />
-            <span class="text-xs">没有找到匹配的应用</span>
+            <Unlink v-if="archFilter === 'orphan'" class="w-9 h-9" />
+            <Package v-else class="w-9 h-9" />
+            <span class="text-xs">
+              {{
+                archFilter === "orphan"
+                  ? "未检测到损坏或孤立程序项，可直接拖入绿色便携软件进行强制清理"
+                  : "没有找到匹配的应用"
+              }}
+            </span>
           </div>
 
           <div v-else class="space-y-1">
@@ -1990,7 +2208,30 @@ onBeforeUnmount(() => {
                       {{ app.version }}
                     </span>
                     <span
-                      v-if="app.arch === 'x86'"
+                      v-if="app.installer_type === 'Portable'"
+                      class="text-[10px] px-1.5 py-0.2 rounded-md font-medium shrink-0 whitespace-nowrap border"
+                      :class="
+                        isDark
+                          ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                          : 'bg-sky-50 text-sky-700 border-sky-200/70'
+                      "
+                    >
+                      绿色便携
+                    </span>
+                    <span
+                      v-else-if="app.is_broken"
+                      class="text-[10px] px-1.5 py-0.2 rounded-md font-medium shrink-0 whitespace-nowrap border"
+                      :class="
+                        isDark
+                          ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                          : 'bg-red-50 text-red-700 border-red-200/70'
+                      "
+                      :title="app.broken_reason"
+                    >
+                      {{ app.broken_reason || "卸载程序丢失" }}
+                    </span>
+                    <span
+                      v-else-if="app.arch === 'x86'"
                       class="text-[10px] px-1.5 py-0.2 rounded-md font-medium shrink-0 whitespace-nowrap"
                       :class="
                         isDark
@@ -2015,8 +2256,28 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- Right: Clean Size Pill (no cluttered vertical buttons!) -->
+              <!-- Right: Quick Remove for Portable/Orphan + Clean Size Pill -->
               <div class="flex items-center gap-2 shrink-0">
+                <button
+                  v-if="archFilter === 'orphan' && !bulkMode"
+                  @click.stop="openForceRemove(app)"
+                  class="px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer whitespace-nowrap"
+                  :class="
+                    isDark
+                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-300 hover:bg-amber-500/25'
+                      : 'bg-amber-50 border-amber-200 text-amber-700 hover:bg-amber-100'
+                  "
+                >
+                  强制清理
+                </button>
+                <button
+                  v-if="app.installer_type === 'Portable' && !bulkMode"
+                  @click.stop="removePortableFromList(app.id)"
+                  class="p-1 rounded-lg opacity-45 hover:opacity-100 transition cursor-pointer"
+                  title="从列表移除（不删除磁盘文件）"
+                >
+                  <X class="w-3.5 h-3.5" />
+                </button>
                 <span
                   v-if="app.size_bytes > 0"
                   class="px-2.5 py-1 rounded-lg font-mono text-xs font-medium tabular-nums whitespace-nowrap"
@@ -2062,11 +2323,11 @@ onBeforeUnmount(() => {
                 清空
               </button>
               <button
-                @click="executeBulkUninstall"
+                @click="bulkConfirmOpen = true"
                 class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
               >
                 <Trash2 class="w-3.5 h-3.5" />
-                <span>批量卸载并清理</span>
+                <span>查看静默队列并卸载</span>
               </button>
             </div>
           </div>
@@ -2161,7 +2422,16 @@ onBeforeUnmount(() => {
 
               <!-- Primary & Secondary Actions -->
               <div class="mt-3.5 space-y-2">
-                <div class="flex items-center gap-2">
+                <div v-if="selectedApp.installer_type === 'Portable'" class="flex items-center gap-2">
+                  <button
+                    @click="openForceRemove(selectedApp)"
+                    class="flex-1 py-2.5 px-3 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] active:scale-[0.99] text-white font-medium text-[13px] shadow-sm shadow-red-500/20 flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                  >
+                    <Zap class="w-4 h-4 shrink-0" />
+                    <span>强制清理绿色软件与残留</span>
+                  </button>
+                </div>
+                <div v-else class="flex items-center gap-2">
                   <button
                     @click="openUninstallConfirm(selectedApp)"
                     class="flex-1 py-2.5 px-3 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] active:scale-[0.99] text-white font-medium text-[13px] shadow-sm shadow-red-500/20 flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
@@ -2205,8 +2475,13 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     @click="handleJumpRegistry(selectedApp.full_registry_path)"
-                    :title="`在 Regedit 中打开：${selectedApp.full_registry_path}`"
-                    class="py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                    :disabled="!selectedApp.full_registry_path"
+                    :title="
+                      selectedApp.full_registry_path
+                        ? `在 Regedit 中打开：${selectedApp.full_registry_path}`
+                        : '绿色软件无标准注册表卸载入口'
+                    "
+                    class="py-1.5 px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                     :class="
                       isDark
                         ? 'bg-zinc-800/80 border-zinc-700/80 text-zinc-200 hover:bg-zinc-800'
@@ -2250,10 +2525,26 @@ onBeforeUnmount(() => {
                     :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
                   >
                     <div class="flex items-center justify-between gap-2">
-                      <span :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">版本号 / 类型</span>
+                      <span :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">安装包类型</span>
+                      <div class="flex items-center gap-1.5">
+                        <span
+                          class="text-[10px] px-1.5 py-0.2 rounded-md border font-medium"
+                          :class="installerBadgeClass(selectedApp.installer_type)"
+                        >
+                          {{ installerLabel(selectedApp.installer_type) }}
+                        </span>
+                        <span
+                          v-if="selectedApp.silent_args_hint"
+                          class="font-mono text-[10px] opacity-75"
+                        >
+                          {{ selectedApp.silent_args_hint }}
+                        </span>
+                      </div>
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                      <span :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">版本号</span>
                       <span class="font-mono truncate">
-                        {{ selectedApp.version || "未记录" }} ·
-                        {{ selectedApp.is_msi ? "MSI 安装包" : "标准桌面程序" }}
+                        {{ selectedApp.version || "未记录" }}
                       </span>
                     </div>
                     <div v-if="selectedApp.install_location" class="space-y-0.5">
@@ -2387,6 +2678,76 @@ onBeforeUnmount(() => {
                     >
                       <Copy class="w-3 h-3 opacity-70" />
                     </button>
+                  </div>
+                </div>
+
+                <!-- Windows Services Group -->
+                <div v-if="previewServiceItems.length > 0" class="space-y-1.5">
+                  <div
+                    class="text-[10.5px] font-medium px-0.5 flex items-center justify-between"
+                    :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+                  >
+                    <span>Windows 后台服务</span>
+                    <span class="font-mono">{{ previewServiceItems.length }}</span>
+                  </div>
+                  <div
+                    v-for="item in previewServiceItems"
+                    :key="item.id"
+                    @click="handleJumpRegistry(item.path)"
+                    class="group p-2 rounded-xl border transition cursor-pointer flex items-start gap-2"
+                    :class="
+                      isDark
+                        ? 'bg-[#1D1D21] border-zinc-800/90 hover:border-purple-500/40'
+                        : 'bg-white border-zinc-200/70 hover:border-purple-300 shadow-[0_1px_2px_rgba(0,0,0,0.02)]'
+                    "
+                    :title="`${item.path}（点击在注册表中查看服务）`"
+                  >
+                    <div class="mt-0.5 shrink-0">
+                      <Server class="w-3.5 h-3.5 text-purple-500" />
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div class="text-[11px] font-medium truncate" :class="isDark ? 'text-zinc-300' : 'text-zinc-700'">
+                        {{ item.value_name || formatPreviewReason(item.reason) }}
+                      </div>
+                      <div class="text-[10.5px] truncate mt-0.5" :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">
+                        {{ formatPreviewReason(item.reason) }}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Scheduled Tasks Group -->
+                <div v-if="previewTaskItems.length > 0" class="space-y-1.5">
+                  <div
+                    class="text-[10.5px] font-medium px-0.5 flex items-center justify-between"
+                    :class="isDark ? 'text-zinc-500' : 'text-zinc-400'"
+                  >
+                    <span>系统计划任务</span>
+                    <span class="font-mono">{{ previewTaskItems.length }}</span>
+                  </div>
+                  <div
+                    v-for="item in previewTaskItems"
+                    :key="item.id"
+                    @click="item.value_name && handleOpenFolder(item.value_name)"
+                    class="group p-2 rounded-xl border transition cursor-pointer flex items-start gap-2"
+                    :class="
+                      isDark
+                        ? 'bg-[#1D1D21] border-zinc-800/90 hover:border-sky-500/40'
+                        : 'bg-white border-zinc-200/70 hover:border-sky-300 shadow-[0_1px_2px_rgba(0,0,0,0.02)]'
+                    "
+                    :title="`${item.path}（点击定位任务定义文件）`"
+                  >
+                    <div class="mt-0.5 shrink-0">
+                      <Clock class="w-3.5 h-3.5 text-sky-500" />
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div class="text-[11px] font-mono truncate" :class="isDark ? 'text-zinc-300' : 'text-zinc-700'">
+                        {{ item.path }}
+                      </div>
+                      <div class="text-[10.5px] truncate mt-0.5" :class="isDark ? 'text-zinc-500' : 'text-zinc-400'">
+                        {{ formatPreviewReason(item.reason) }}
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -2649,6 +3010,24 @@ onBeforeUnmount(() => {
             class="rounded-xl border p-3.5 space-y-2 text-xs"
             :class="isDark ? 'bg-zinc-900/70 border-zinc-800' : 'bg-zinc-50 border-zinc-200/70'"
           >
+            <div class="flex justify-between items-center">
+              <span :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">安装包类型</span>
+              <div class="flex items-center gap-1.5">
+                <span
+                  class="text-[10.5px] px-1.5 py-0.2 rounded-md border font-medium"
+                  :class="installerBadgeClass(activeApp.installer_type)"
+                >
+                  {{ installerLabel(activeApp.installer_type) }}
+                </span>
+                <span
+                  v-if="activeApp.silent_args_hint"
+                  class="font-mono text-[11px] px-1.5 py-0.2 rounded-md"
+                  :class="isDark ? 'bg-zinc-800 text-zinc-300' : 'bg-zinc-200/70 text-zinc-700'"
+                >
+                  {{ activeApp.silent_args_hint }}
+                </span>
+              </div>
+            </div>
             <div class="flex justify-between">
               <span :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">占用空间</span>
               <span class="font-mono font-medium">{{ formatBytes(activeApp.size_bytes) }}</span>
@@ -2676,6 +3055,30 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <!-- Optional Unattended Silent Uninstall Toggle -->
+          <label
+            v-if="activeApp.can_silent_uninstall"
+            class="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs cursor-pointer select-none"
+            :class="
+              isDark
+                ? 'bg-blue-500/10 border-blue-500/25 text-blue-200'
+                : 'bg-blue-50/70 border-blue-200/80 text-blue-900'
+            "
+          >
+            <div>
+              <div class="font-medium">尝试无人值守静默卸载（自动补全静默参数）</div>
+              <div class="text-[11px] opacity-75 mt-0.5">
+                已识别为 {{ installerLabel(activeApp.installer_type) }}，开启后将自动附加
+                <code class="font-mono">{{ activeApp.silent_args_hint }}</code> 减少弹窗点击
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              v-model="preferQuietSingle"
+              class="w-4 h-4 accent-blue-600 shrink-0 cursor-pointer"
+            />
+          </label>
 
           <p class="text-xs leading-relaxed" :class="isDark ? 'text-zinc-400' : 'text-zinc-500'">
             即将调用官方卸载程序并通过
@@ -2905,7 +3308,14 @@ onBeforeUnmount(() => {
             >
               <div>
                 共检出 <strong class="text-blue-500">{{ residuals.length }}</strong> 项关联残留（文件
-                {{ residualStats.fileCount }} 项，注册表 {{ residualStats.regCount }} 项）
+                {{ residualStats.fileCount }}
+                <template v-if="residualStats.serviceCount > 0">
+                  · 服务 <strong class="text-purple-500">{{ residualStats.serviceCount }}</strong>
+                </template>
+                <template v-if="residualStats.taskCount > 0">
+                  · 计划任务 <strong class="text-sky-500">{{ residualStats.taskCount }}</strong>
+                </template>
+                · 注册表 {{ residualStats.regCount }}）
               </div>
               <div class="flex items-center gap-2.5">
                 <button
@@ -2945,6 +3355,8 @@ onBeforeUnmount(() => {
                 <div class="mt-0.5 shrink-0">
                   <Folder v-if="item.kind === 'Directory'" class="w-4 h-4 text-amber-500" />
                   <FileText v-else-if="item.kind === 'File'" class="w-4 h-4 text-blue-500" />
+                  <Server v-else-if="item.kind === 'WindowsService'" class="w-4 h-4 text-purple-500" />
+                  <Clock v-else-if="item.kind === 'ScheduledTask'" class="w-4 h-4 text-sky-500" />
                   <Database v-else class="w-4 h-4 text-emerald-500" />
                 </div>
                 <div class="min-w-0 flex-1 space-y-0.5">
@@ -2975,8 +3387,11 @@ onBeforeUnmount(() => {
                   </div>
                   <div class="font-mono text-xs break-all opacity-90">
                     {{ item.path }}
-                    <span v-if="item.value_name" class="text-amber-500">
+                    <span v-if="item.kind === 'RegistryValue' && item.value_name" class="text-amber-500">
                       → [值: {{ item.value_name }}]
+                    </span>
+                    <span v-else-if="item.kind === 'WindowsService' && item.value_name" class="text-purple-500">
+                      [服务名: {{ item.value_name }}]
                     </span>
                   </div>
                 </div>
@@ -2984,7 +3399,9 @@ onBeforeUnmount(() => {
                   @click.prevent.stop="
                     item.kind === 'Directory' || item.kind === 'File'
                       ? handleOpenFolder(item.path)
-                      : handleJumpRegistry(item.path)
+                      : item.kind === 'ScheduledTask'
+                        ? item.value_name && handleOpenFolder(item.value_name)
+                        : handleJumpRegistry(item.path)
                   "
                   class="p-1 opacity-50 hover:opacity-100 shrink-0 cursor-pointer"
                   title="打开所在位置查看"
@@ -3391,6 +3808,153 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== Bulk Silent Queue Confirm Modal ==================== -->
+    <div
+      v-if="bulkConfirmOpen"
+      class="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-6"
+    >
+      <div
+        class="w-full max-w-2xl rounded-2xl border shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+        :class="
+          isDark
+            ? 'bg-[#1E1E22] border-zinc-700/80 text-zinc-100'
+            : 'bg-white border-zinc-200 text-zinc-900'
+        "
+      >
+        <div
+          class="flex items-center justify-between px-5 py-3.5 border-b"
+          :class="isDark ? 'border-zinc-800' : 'border-zinc-100'"
+        >
+          <div class="text-sm font-semibold">
+            批量静默卸载队列 ({{ bulkSelectedApps.length }} 款应用)
+          </div>
+          <button
+            @click="bulkConfirmOpen = false"
+            class="p-1 rounded-lg cursor-pointer"
+            :class="isDark ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-zinc-100 text-zinc-500'"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <div class="p-4 space-y-3 overflow-y-auto flex-1">
+          <label
+            class="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs cursor-pointer select-none"
+            :class="
+              isDark
+                ? 'bg-blue-500/10 border-blue-500/25 text-blue-200'
+                : 'bg-blue-50/75 border-blue-200/80 text-blue-900'
+            "
+          >
+            <div>
+              <div class="font-medium">启用无人值守静默卸载（自动识别安装包类型并补全参数）</div>
+              <div class="text-[11px] opacity-75 mt-0.5">
+                支持自动为 NSIS、Inno Setup、MSI、Squirrel 补全静默卸载开关，减少人工逐个点击
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              v-model="bulkPreferQuiet"
+              class="w-4 h-4 accent-blue-600 shrink-0 cursor-pointer"
+            />
+          </label>
+
+          <div class="space-y-1.5">
+            <div
+              v-for="app in bulkSelectedApps"
+              :key="app.id"
+              class="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-xs"
+              :class="isDark ? 'bg-zinc-900/60 border-zinc-800' : 'bg-zinc-50/80 border-zinc-200/80'"
+            >
+              <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                <div
+                  class="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0"
+                  :class="isDark ? 'bg-zinc-800 border-zinc-700' : 'bg-white border-zinc-200'"
+                >
+                  <img v-if="app.icon_data_url" :src="app.icon_data_url" class="w-5 h-5 object-contain" />
+                  <Package v-else class="w-4 h-4 opacity-50" />
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="font-medium truncate">{{ app.name }}</div>
+                  <div class="flex items-center gap-1.5 mt-0.5">
+                    <span
+                      class="text-[10px] px-1.5 py-0.2 rounded-md border font-medium"
+                      :class="installerBadgeClass(app.installer_type)"
+                    >
+                      {{ installerLabel(app.installer_type) }}
+                    </span>
+                    <span
+                      v-if="app.silent_args_hint"
+                      class="font-mono text-[10px] px-1.5 py-0.2 rounded-md"
+                      :class="isDark ? 'bg-zinc-800 text-zinc-300' : 'bg-zinc-200/70 text-zinc-700'"
+                    >
+                      {{ app.silent_args_hint }}
+                    </span>
+                    <span v-else class="text-[10.5px] opacity-55">无内置静默参数</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="shrink-0 text-[11px] font-medium flex items-center gap-1.5">
+                <template v-if="bulkPreferQuiet && app.can_silent_uninstall">
+                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  <span class="text-emerald-600 dark:text-emerald-400">可全自动静默</span>
+                </template>
+                <template v-else>
+                  <span class="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  <span class="text-amber-600 dark:text-amber-400">将弹出交互窗口</span>
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <div
+            class="text-[11.5px] px-3 py-2 rounded-xl border"
+            :class="isDark ? 'bg-zinc-900/50 border-zinc-800 text-zinc-400' : 'bg-zinc-50 border-zinc-200/70 text-zinc-500'"
+          >
+            队列全部卸载完成后，将自动汇总扫描 {{ bulkSelectedApps.length }} 款应用的文件、后台服务、计划任务与注册表残留。
+          </div>
+        </div>
+
+        <div
+          class="px-5 py-3.5 border-t flex items-center justify-end gap-2"
+          :class="isDark ? 'border-zinc-800 bg-zinc-900/50' : 'border-zinc-100 bg-zinc-50/80'"
+        >
+          <button
+            @click="bulkConfirmOpen = false"
+            class="px-4 py-2 rounded-xl border text-xs font-medium cursor-pointer"
+            :class="isDark ? 'border-zinc-700 hover:bg-zinc-800' : 'border-zinc-200 bg-white hover:bg-zinc-100'"
+          >
+            取消
+          </button>
+          <button
+            @click="executeBulkUninstall"
+            class="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#FF3B30] hover:bg-[#E6352B] text-white text-xs font-medium cursor-pointer shadow-sm"
+          >
+            <Trash2 class="w-3.5 h-3.5" />
+            <span>开始批量卸载 ({{ bulkSelectedApps.length }})</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== Global Drag-and-Drop Overlay for Portable Apps ==================== -->
+    <div
+      v-if="isDraggingFile"
+      class="fixed inset-0 z-50 pointer-events-none bg-blue-500/15 backdrop-blur-[2px] border-4 border-dashed border-blue-500 flex items-center justify-center"
+    >
+      <div
+        class="px-6 py-4 rounded-2xl shadow-2xl border flex items-center gap-3"
+        :class="isDark ? 'bg-zinc-900/95 border-blue-500/40 text-zinc-100' : 'bg-white/95 border-blue-300 text-zinc-900'"
+      >
+        <Upload class="w-6 h-6 text-blue-500" />
+        <div>
+          <div class="text-sm font-semibold">松开以识别绿色便携软件</div>
+          <div class="text-xs opacity-70">支持拖入软件安装目录、主程序 (.exe) 或快捷方式 (.lnk)</div>
         </div>
       </div>
     </div>
